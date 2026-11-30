@@ -558,6 +558,11 @@
               <summary aria-label="Response options" title="Response options"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg></summary>
               <div class="composer-options-menu"><strong>Response options</strong>
             <label class="raw-response-switch">
+              <input type="checkbox" role="switch" data-stream-response-toggle checked>
+              <span aria-hidden="true"></span>
+              <strong>Stream responses</strong>
+            </label>
+            <label class="raw-response-switch">
               <input type="checkbox" role="switch" name="include_raw_response" {% if active_run and active_run.include_raw_response %}checked{% endif %} {% if active_run %}disabled{% endif %}>
               <span aria-hidden="true"></span>
               <strong>Show raw model response</strong>

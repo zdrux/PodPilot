@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from copy import deepcopy
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import wraps
 from typing import Literal, Protocol
 from urllib.parse import urlparse

@@ -768,6 +768,136 @@ window.PodPilotPage.register("app.js", (page) => {
     });
   }
   const actionModeNotice = document.querySelector("[data-action-mode-notice]");
+  const streamPreferenceKey = "podpilot-stream-responses";
+  const streamAnimateKey = "podpilot-animate-latest-reply";
+  const isStreamingEnabled = () => {
+    try { return window.localStorage.getItem(streamPreferenceKey) !== "false"; } catch (_e) { return true; }
+  };
+  const streamToggle = adhocForm?.querySelector("[data-stream-response-toggle]");
+  if (streamToggle) {
+    streamToggle.checked = isStreamingEnabled();
+    streamToggle.addEventListener("change", () => {
+      try { window.localStorage.setItem(streamPreferenceKey, String(streamToggle.checked)); } catch (_e) { /* optional */ }
+    });
+  }
+  const animateLatestAssistantReply = () => {
+    let pending = null;
+    try {
+      const raw = window.sessionStorage.getItem(streamAnimateKey);
+      if (raw) {
+        window.sessionStorage.removeItem(streamAnimateKey);
+        pending = JSON.parse(raw);
+      }
+    } catch (_e) { /* optional */ }
+    if (!pending || pending.path !== window.location.pathname || Date.now() - Number(pending.at || 0) > 15000) return;
+    if (!isStreamingEnabled() || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    const thread = document.querySelector(".ask-thread");
+    const messages = thread ? Array.from(thread.querySelectorAll(".chat-message.chat-assistant:not(.chat-pending)")) : [];
+    const latest = messages[messages.length - 1];
+    if (!latest) return;
+
+    const blocks = Array.from(latest.children).filter((el) => !el.classList.contains("chat-meta"));
+    if (!blocks.length) return;
+
+    const steps = [];
+    let totalChars = 0;
+    blocks.forEach((block) => {
+      if (block.classList.contains("chat-markdown")) {
+        const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+        const textEntries = [];
+        let node = walker.nextNode();
+        while (node) {
+          if (node.nodeValue && node.nodeValue.length > 0) {
+            textEntries.push({node, full: node.nodeValue});
+            totalChars += node.nodeValue.length;
+            node.nodeValue = "";
+          }
+          node = walker.nextNode();
+        }
+        if (textEntries.length) {
+          block.classList.add("stream-block-hidden");
+          steps.push({kind: "text", block, entries: textEntries});
+        }
+      } else {
+        block.classList.add("stream-block-hidden");
+        steps.push({kind: "reveal", block});
+      }
+    });
+    if (!steps.length) return;
+
+    latest.classList.add("is-streaming-reply");
+    const cursor = document.createElement("span");
+    cursor.className = "stream-typing-cursor";
+    cursor.setAttribute("aria-hidden", "true");
+
+    // Adaptive typing cadence: snappy on short replies, capped around ~2.8s on long replies
+    const charsPerFrame = Math.max(3, Math.min(28, Math.ceil(totalChars / 150)));
+    let stepIndex = 0;
+    let entryIndex = 0;
+    let charIndex = 0;
+    let frameId = 0;
+    let finished = false;
+
+    const finishImmediately = () => {
+      if (finished) return;
+      finished = true;
+      if (frameId) window.cancelAnimationFrame(frameId);
+      cursor.remove();
+      steps.forEach((step) => {
+        step.block.classList.remove("stream-block-hidden");
+        step.block.classList.add("stream-block-visible");
+        if (step.kind === "text") {
+          step.entries.forEach((entry) => { entry.node.nodeValue = entry.full; });
+        }
+      });
+      latest.classList.remove("is-streaming-reply");
+      latest.removeEventListener("click", finishImmediately);
+    };
+
+    latest.addEventListener("click", finishImmediately, {once: true});
+    page.cleanup(finishImmediately);
+
+    const tick = () => {
+      if (finished) return;
+      const follow = thread ? (thread.scrollHeight - thread.scrollTop - thread.clientHeight) < 80 : false;
+      let budget = charsPerFrame;
+      while (budget > 0 && stepIndex < steps.length) {
+        const step = steps[stepIndex];
+        step.block.classList.remove("stream-block-hidden");
+        step.block.classList.add("stream-block-visible");
+        if (step.kind === "reveal") {
+          stepIndex += 1;
+          budget -= Math.max(6, Math.floor(charsPerFrame / 2));
+          continue;
+        }
+        const entry = step.entries[entryIndex];
+        const remaining = entry.full.length - charIndex;
+        const take = Math.min(budget, remaining);
+        charIndex += take;
+        budget -= take;
+        entry.node.nodeValue = entry.full.slice(0, charIndex);
+        if (entry.node.parentNode) {
+          entry.node.parentNode.insertBefore(cursor, entry.node.nextSibling);
+        }
+        if (charIndex >= entry.full.length) {
+          entryIndex += 1;
+          charIndex = 0;
+          if (entryIndex >= step.entries.length) {
+            stepIndex += 1;
+            entryIndex = 0;
+          }
+        }
+      }
+      if (follow && thread) thread.scrollTop = thread.scrollHeight;
+      if (stepIndex < steps.length) {
+        frameId = window.requestAnimationFrame(tick);
+      } else {
+        finishImmediately();
+      }
+    };
+    frameId = window.requestAnimationFrame(tick);
+  };
+  animateLatestAssistantReply();
   const modelPicker = adhocForm?.querySelector("[data-model-picker]");
   if (modelPicker) {
     const modelSelect = modelPicker.querySelector("#chat-model-select");
@@ -776,12 +906,14 @@ window.PodPilotPage.register("app.js", (page) => {
     const modelPrefKey = "podpilot-selected-chat-model";
     const syncModelPickerLabel = () => {
       if (!pickerLabel) return;
-      const modelName = modelSelect?.value || modelPicker.dataset.defaultModel || "Model";
+      const fullModelName = modelSelect?.value || modelPicker.dataset.defaultModel || "Model";
+      const shortModelName = fullModelName.includes("/") ? fullModelName.split("/").pop() : fullModelName;
       const reasoningVal = reasoningSelect?.value || "";
       const reasoningText = reasoningVal && reasoningVal !== "provider_default"
         ? reasoningVal.charAt(0).toUpperCase() + reasoningVal.slice(1)
         : "";
-      pickerLabel.textContent = reasoningText ? `${modelName} · ${reasoningText}` : modelName;
+      pickerLabel.textContent = reasoningText ? `${shortModelName} · ${reasoningText}` : shortModelName;
+      pickerLabel.title = fullModelName;
     };
     modelSelect?.addEventListener("change", () => {
       try { window.sessionStorage.setItem(modelPrefKey, modelSelect.value); } catch (_e) { /* optional */ }
@@ -848,7 +980,12 @@ window.PodPilotPage.register("app.js", (page) => {
       clusterPicker?.querySelector("[data-cluster-checkbox]:checked")
     );
     askSubmit.disabled = !ready || !hasSelectedCluster;
-    askSubmit.textContent = "Submit";
+    if (!askSubmit.classList.contains("composer-send-button")) {
+      askSubmit.textContent = "Submit";
+    } else {
+      askSubmit.setAttribute("aria-label", "Submit");
+      askSubmit.title = "Send";
+    }
   };
   const composerDraftKey = adhocForm?.dataset.chatUrl
     ? `podpilot-composer-draft:${adhocForm.dataset.chatUrl}`
@@ -1583,6 +1720,11 @@ window.PodPilotPage.register("app.js", (page) => {
     const finish = (payload) => {
       const thread = pendingRun.closest(".ask-thread");
       const destination = new URL(payload.location || window.location.pathname, window.location.href);
+      if (isStreamingEnabled() && payload.status === "succeeded") {
+        try {
+          window.sessionStorage.setItem(streamAnimateKey, JSON.stringify({path: destination.pathname, at: Date.now()}));
+        } catch (_error) { /* optional */ }
+      }
       if (thread && !nearScrollEnd(thread) && destination.pathname === window.location.pathname) {
         try {
           window.sessionStorage.setItem(chatScrollRestoreKey, JSON.stringify({top: thread.scrollTop, at: Date.now()}));
@@ -1601,7 +1743,12 @@ window.PodPilotPage.register("app.js", (page) => {
         "Cancel this investigation? PodPilot will attempt to stop the active model request and oc command. Operations that already completed cannot be rolled back."
       )) return;
       cancelRun.disabled = true;
-      cancelRun.textContent = "Cancelling…";
+      if (!cancelRun.classList.contains("composer-send-button")) {
+        cancelRun.textContent = "Cancelling…";
+      } else {
+        cancelRun.setAttribute("aria-label", "Cancelling…");
+        cancelRun.title = "Cancelling…";
+      }
       if (current) current.textContent = "Requesting best-effort cancellation…";
       try {
         const response = await page.fetch(cancelRun.dataset.cancelUrl, {
@@ -1705,7 +1852,15 @@ window.PodPilotPage.register("app.js", (page) => {
       textarea?.focus({preventScroll: true});
       if (rawResponseToggle) rawResponseToggle.disabled = true;
       if (reasoningSelect) reasoningSelect.disabled = true;
-      if (submit) { submit.disabled = true; submit.textContent = "Submitting…"; }
+      if (submit) {
+        submit.disabled = true;
+        if (!submit.classList.contains("composer-send-button")) {
+          submit.textContent = "Submitting…";
+        } else {
+          submit.setAttribute("aria-label", "Submitting…");
+          submit.title = "Sending…";
+        }
+      }
       try {
         const response = await page.fetch(adhocForm.dataset.chatUrl, {
           method: "POST",

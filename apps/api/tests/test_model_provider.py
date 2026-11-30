@@ -1111,6 +1111,27 @@ def test_plain_http_rejects_external_or_mismatched_transport(
         validate_model_endpoint(base_url, tls_mode)
 
 
+def test_list_models_returns_sorted_unique_ids() -> None:
+    fake_client = SimpleNamespace(
+        models=SimpleNamespace(
+            list=lambda: SimpleNamespace(
+                data=[
+                    SimpleNamespace(id="publishers/spt-llm/models/redhat-ai-gpt-oss-120b-essential"),
+                    SimpleNamespace(id="publishers/spt-llm/models/redhat-ai-gemma-4-31b-it"),
+                    SimpleNamespace(id="publishers/spt-llm/models/redhat-ai-gpt-oss-120b-essential"),
+                ]
+            )
+        )
+    )
+    provider = OpenAIChatCompletionsProvider()
+    provider._client = lambda _profile, _key: fake_client  # type: ignore[method-assign]
+    models = provider.list_models(profile(), "secret-token")
+    assert models == [
+        "publishers/spt-llm/models/redhat-ai-gemma-4-31b-it",
+        "publishers/spt-llm/models/redhat-ai-gpt-oss-120b-essential",
+    ]
+
+
 def test_chat_completions_schema_failure_names_contract_without_echoing_content() -> None:
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=InvalidPlanCompletions())
