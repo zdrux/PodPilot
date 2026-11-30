@@ -3133,73 +3133,6 @@ html[data-theme] .ask-page .operation-event.operation-write > .operation-event-b
 .model-id-input-row > button { flex: 0 0 auto; white-space: nowrap; }
 .discovered-models-select { margin-top: 6px; width: 100%; }
 
-/* Sidebar: environment-grouped clusters (DEV / UAT / PROD) */
-.nav-cluster-env-group + .nav-cluster-env-group { margin-top: 8px; }
-.nav-cluster-env-heading {
-  padding: 2px 8px 3px;
-  color: var(--theme-muted, var(--muted));
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: .06em;
-  text-transform: uppercase;
-  opacity: .8;
-}
-
-/* Wide single-column Ask reading layout (reclaims the 180px author gutter) */
-.ask-thread {
-  width: 100%;
-  max-width: none !important;
-  margin-inline: 0 !important;
-  padding-inline: 24px !important;
-  background: transparent !important;
-}
-.ask-thread > * {
-  width: 100%;
-  max-width: 1120px;
-  margin-inline: auto;
-}
-.ask-thread .chat-message {
-  display: block !important;
-  grid-template-columns: none !important;
-  padding: 16px 0 !important;
-}
-.ask-thread .chat-markdown {
-  max-width: none !important;
-}
-.ask-thread .chat-message > *:not(.chat-meta) {
-  grid-column: auto !important;
-}
-.ask-thread .chat-meta {
-  grid-column: auto !important;
-  grid-row: auto !important;
-  display: flex !important;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 10px;
-  margin-bottom: 8px;
-  padding-top: 0;
-}
-.ask-thread .chat-meta strong {
-  flex-basis: auto !important;
-}
-.ask-thread .chat-meta .message-model-diagnostics {
-  flex-basis: auto !important;
-  width: auto !important;
-  margin-top: 0 !important;
-  margin-left: auto;
-}
-.ask-thread .chat-message.chat-user {
-  border-bottom-color: color-mix(in srgb, var(--theme-border, var(--border)) 60%, transparent);
-}
-.ask-thread .chat-message.chat-user .chat-markdown {
-  display: inline-block;
-  max-width: 100%;
-  padding: 10px 14px;
-  border: 1px solid var(--theme-border, var(--border));
-  border-radius: 14px;
-  background: var(--theme-surface, var(--surface-raised));
-}
-
 /* Clean inline answer table */
 .answer-table-inline {
   margin: 12px 0 16px;
@@ -3246,9 +3179,7 @@ html[data-theme] .ask-page .operation-event.operation-write > .operation-event-b
 }
 .ask-composer .chat-form {
   width: 100%;
-  max-width: 1120px;
-  margin-inline: auto;
-  padding: 0 24px !important;
+  padding: 0 22px !important;
 }
 .ask-composer .composer-input-wrap {
   border: 1px solid var(--theme-border, var(--border-bright)) !important;
@@ -3380,23 +3311,26 @@ html[data-theme] .ask-page .operation-event.operation-write > .operation-event-b
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.composer-model-menu {
+.ask-composer .composer-model-menu {
   left: 0;
   right: auto;
-  width: min(360px, 85vw);
-  max-width: 90vw;
+  width: min(360px, 85vw) !important;
+  max-width: 90vw !important;
 }
-.composer-model-menu .reasoning-effort-picker {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 4px;
-  width: 100%;
+.ask-composer .composer-model-menu label.reasoning-effort-picker {
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: stretch !important;
+  justify-content: flex-start !important;
+  gap: 5px !important;
+  width: 100% !important;
+  margin: 10px 0 0 !important;
 }
-.composer-model-menu .reasoning-effort-picker select {
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
+.ask-composer .composer-model-menu label.reasoning-effort-picker select {
+  width: 100% !important;
+  max-width: 100% !important;
+  min-width: 0 !important;
+  box-sizing: border-box;
   overflow: hidden;
   text-overflow: ellipsis;
 }

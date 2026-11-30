@@ -77,47 +77,18 @@
             <div class="nav-subtree-heading">
               <span>Available</span>
             </div>
-            {% if workspace_clusters %}
-            {% set known_envs = ['dev', 'uat', 'prod'] %}
-            {% for env_key in known_envs %}
-            {% set env_clusters = workspace_clusters | selectattr('environment', 'equalto', env_key) | list %}
-            {% if env_clusters %}
-            <div class="nav-cluster-env-group">
-              <div class="nav-cluster-env-heading">{{ env_key | upper }}</div>
-              <ul class="nav-session-list nav-cluster-list">
-                {% for cluster in env_clusters %}
-                <li>
-                  <a class="nav-session-link nav-cluster-link" href="/clusters/{{ cluster.id }}/ask" title="Start a conversation with {{ cluster.name }}">
-                    <span class="cluster-session-status {% if cluster.session_connected %}connected{% else %}disconnected{% endif %}" aria-hidden="true"></span>
-                    <span><strong>{{ cluster.name }}</strong><small>{{ 'Signed in' if cluster.session_connected else 'Sign-in required' }}</small></span>
-                  </a>
-                </li>
-                {% endfor %}
-              </ul>
-            </div>
-            {% endif %}
-            {% endfor %}
-            {% set other_clusters = workspace_clusters | rejectattr('environment', 'in', known_envs) | list %}
-            {% if other_clusters %}
-            <div class="nav-cluster-env-group">
-              <div class="nav-cluster-env-heading">OTHER</div>
-              <ul class="nav-session-list nav-cluster-list">
-                {% for cluster in other_clusters %}
-                <li>
-                  <a class="nav-session-link nav-cluster-link" href="/clusters/{{ cluster.id }}/ask" title="Start a conversation with {{ cluster.name }}">
-                    <span class="cluster-session-status {% if cluster.session_connected %}connected{% else %}disconnected{% endif %}" aria-hidden="true"></span>
-                    <span><strong>{{ cluster.name }}</strong><small>{{ cluster.environment | upper }} · {{ 'Signed in' if cluster.session_connected else 'Sign-in required' }}</small></span>
-                  </a>
-                </li>
-                {% endfor %}
-              </ul>
-            </div>
-            {% endif %}
-            {% else %}
             <ul class="nav-session-list nav-cluster-list">
+              {% for cluster in workspace_clusters %}
+              <li>
+                <a class="nav-session-link nav-cluster-link" href="/clusters/{{ cluster.id }}/ask" title="Start a conversation with {{ cluster.name }}">
+                  <span class="cluster-session-status {% if cluster.session_connected %}connected{% else %}disconnected{% endif %}" aria-hidden="true"></span>
+                  <span><strong>{{ cluster.name }}</strong><small>{{ cluster.environment | upper }} · {{ 'Signed in' if cluster.session_connected else 'Sign-in required' }}</small></span>
+                </a>
+              </li>
+              {% else %}
               <li class="nav-session-empty">No clusters are available.</li>
+              {% endfor %}
             </ul>
-            {% endif %}
           </div>
         </div>
         {% endif %}
