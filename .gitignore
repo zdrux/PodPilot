@@ -17,6 +17,7 @@ metadata.json
 *.crt
 *.csr
 *.token
+pip.config
 
 # OpenShift installer and machine artifacts
 *.iso

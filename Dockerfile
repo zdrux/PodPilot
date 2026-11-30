@@ -7,8 +7,11 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /opt/app-root/src
 
-COPY requirements.lock ./requirements.lock
-RUN python -m pip install --no-cache-dir --progress-bar off --require-hashes -r requirements.lock
+COPY requirements.lock pip.config* /tmp/
+RUN cp /tmp/requirements.lock ./requirements.lock && \
+    PIP_CONFIG_FILE=/tmp/pip.config \
+    python -m pip install --no-cache-dir --progress-bar off --require-hashes -r requirements.lock && \
+    rm -f /tmp/pip.config /tmp/requirements.lock
 
 COPY pyproject.toml ./pyproject.toml
 COPY apps/api ./apps/api
