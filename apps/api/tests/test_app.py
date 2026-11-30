@@ -5581,11 +5581,9 @@ def test_ask_renders_grouped_resource_presentation_without_parsing_prose(
     assert "Central <script>alert(1)</script>" not in rendered.text
     assert "Legacy inventory" in rendered.text
     assert "hostless-legacy-row" not in rendered.text
-    assert 'class="answer-table-result"' in rendered.text
-    assert "Dynamic columns parsed from PodPilot’s safe Markdown response" in rendered.text
-    assert "Answer-derived" in rendered.text
-    assert "Copy for email" in rendered.text
+    assert 'class="answer-table-result answer-table-inline"' in rendered.text
     assert 'data-copy-table="answer-table-data-' in rendered.text
+    assert 'data-csv-table="answer-table-data-' in rendered.text
     assert "Interpreted policies" in rendered.text
     assert "Blocks inbound traffic" in rendered.text
     assert "The policy effect remains visible." in rendered.text
@@ -15085,36 +15083,52 @@ def test_cluster_registration_is_configuration_admin_only_and_shared(tmp_path: P
     engine.dispose()
 
 
-def test_cluster_memory_is_versioned_scoped_and_authorized(tmp_path: Path) -> None:
+def test_cluster_memory_is_simplified_scoped_and_authorized(tmp_path: Path) -> None:
     app, settings = make_app(
         tmp_path,
-        assignments={"ada": Role.READ_WRITE, "grace": Role.INVESTIGATOR, "vic": Role.VIEWER},
+        assignments={
+            "ada": Role.READ_WRITE,
+            "grace": Role.INVESTIGATOR,
+            "dan": Role.DELEGATED_OPERATOR,
+            "vic": Role.VIEWER,
+        },
         source=FakeAlertSource(),
     )
     with TestClient(app) as client:
         page = client.get("/memory", headers={"x-forwarded-user": "ada"})
         assert page.status_code == 200
-        assert "retrieved for Ask PodPilot" in page.text
+        assert 'id="knowledge-form"' in page.text
+        assert "Selecting nothing applies this memory to all clusters and all chats." in page.text
+        for removed in (
+            "Evidence boundary",
+            "Retrieval preview",
+            'name="verification_state"',
+            'name="source"',
+            'name="owner"',
+            'name="resource_kind"',
+            'name="resource_name"',
+            'name="sensitivity"',
+            'name="expires_at"',
+        ):
+            assert removed not in page.text
+
         csrf_match = re.search(r'name="podpilot-csrf" content="([^"]+)"', page.text)
         assert csrf_match is not None
-        approver_headers = {
+        admin_headers = {
             "x-forwarded-user": "ada",
             "x-podpilot-csrf": csrf_match.group(1),
         }
 
+        # Creating a memory entry requires only title and content (no provenance/draft/sensitivity/expiry).
         saved = client.post(
             "/api/v1/knowledge",
-            headers=approver_headers,
+            headers=admin_headers,
             data={
                 "title": "Payments registry mirror",
                 "content": "# Image pulls\n\nPayments workloads pull through mirror.corp.example.",
-                "source": "Platform team runbook",
                 "source_type": "cluster_fact",
                 "cluster_id": "test-cluster",
                 "namespace": "payments",
-                "owner": "platform-team",
-                "verification_state": "reviewed",
-                "sensitivity": "internal",
             },
         )
         assert saved.status_code == 200
@@ -15133,60 +15147,21 @@ def test_cluster_memory_is_versioned_scoped_and_authorized(tmp_path: Path) -> No
         assert len(in_scope.json()["results"]) == 1
         assert in_scope.json()["results"][0]["heading"] == "Image pulls"
 
-        draft = client.post(
+        # Updating an entry updates it in-place and re-indexes FTS5.
+        updated = client.post(
             "/api/v1/knowledge",
-            headers=approver_headers,
-            data={
-                "title": "Unreviewed proxy note", "content": "Use tentative-proxy.example.",
-                "source": "Operator note", "source_type": "cluster_fact",
-                "cluster_id": "test-cluster", "owner": "ada",
-                "verification_state": "draft", "sensitivity": "internal",
-            },
-        )
-        assert draft.status_code == 200
-        assert client.get(
-            "/api/v1/knowledge/search?q=tentative-proxy",
-            headers={"x-forwarded-user": "grace"},
-        ).json()["results"] == []
-
-        restricted = client.post(
-            "/api/v1/knowledge",
-            headers=approver_headers,
-            data={
-                "title": "Restricted escalation path", "content": "Escalate frobnicator faults.",
-                "source": "SRE handbook", "source_type": "runbook",
-                "cluster_id": "test-cluster", "owner": "sre",
-                "verification_state": "reviewed", "sensitivity": "restricted",
-            },
-        )
-        assert restricted.status_code == 200
-        assert client.get(
-            "/api/v1/knowledge/search?q=frobnicator",
-            headers={"x-forwarded-user": "grace"},
-        ).json()["results"] == []
-        assert len(client.get(
-            "/api/v1/knowledge/search?q=frobnicator",
-            headers={"x-forwarded-user": "ada"},
-        ).json()["results"]) == 1
-        investigator_page = client.get("/memory", headers={"x-forwarded-user": "grace"})
-        assert "Restricted escalation path" not in investigator_page.text
-        assert "Unreviewed proxy note" not in investigator_page.text
-
-        revised = client.post(
-            "/api/v1/knowledge",
-            headers=approver_headers,
+            headers=admin_headers,
             data={
                 "logical_id": first["logical_id"],
                 "title": "Payments registry mirror",
                 "content": "# Image pulls\n\nPayments now uses quay-mirror.corp.example.",
-                "source": "Platform team runbook", "source_type": "cluster_fact",
-                "cluster_id": "test-cluster", "namespace": "payments",
-                "owner": "platform-team", "verification_state": "reviewed",
-                "sensitivity": "internal",
+                "source_type": "cluster_fact",
+                "cluster_id": "test-cluster",
+                "namespace": "payments",
             },
         )
-        assert revised.status_code == 200
-        assert revised.json()["version"] == 2
+        assert updated.status_code == 200
+        assert updated.json()["document_id"] == first["document_id"]
         assert client.get(
             "/api/v1/knowledge/search?q=workloads&namespace=payments",
             headers={"x-forwarded-user": "grace"},
@@ -15197,8 +15172,8 @@ def test_cluster_memory_is_versioned_scoped_and_authorized(tmp_path: Path) -> No
         ).json()["results"]) == 1
 
         disabled = client.post(
-            f"/api/v1/knowledge/{revised.json()['document_id']}/status",
-            headers=approver_headers,
+            f"/api/v1/knowledge/{updated.json()['document_id']}/status",
+            headers=admin_headers,
             data={"enabled": "false"},
         )
         assert disabled.json()["status"] == "disabled"
@@ -15212,28 +15187,32 @@ def test_cluster_memory_is_versioned_scoped_and_authorized(tmp_path: Path) -> No
             headers={"x-forwarded-user": "grace"},
         )
         assert punctuation.status_code == 200
-        assert client.get("/memory", headers={"x-forwarded-user": "vic"}).status_code == 403
-        forbidden_write = client.post(
-            "/api/v1/knowledge", headers={
-                "x-forwarded-user": "grace", "x-podpilot-csrf": csrf_match.group(1),
-            }, data={},
-        )
-        assert forbidden_write.status_code == 403
+
+        # Non-admin users remain blocked from /memory and mutating cluster memory.
+        for non_admin in ("grace", "dan", "vic"):
+            assert client.get("/memory", headers={"x-forwarded-user": non_admin}).status_code == 403
+            forbidden_write = client.post(
+                "/api/v1/knowledge", headers={
+                    "x-forwarded-user": non_admin, "x-podpilot-csrf": csrf_match.group(1),
+                }, data={"title": "Nope", "content": "Blocked"},
+            )
+            assert forbidden_write.status_code == 403
 
     engine = build_engine(settings)
     with Session(engine) as db_session:
-        versions = list(db_session.scalars(
+        docs = list(db_session.scalars(
             select(KnowledgeDocument)
             .where(KnowledgeDocument.logical_id == first["logical_id"])
-            .order_by(KnowledgeDocument.version)
         ))
-        assert [item.version for item in versions] == [1, 2]
-        assert versions[0].is_current is False
-        assert versions[1].is_current is True
+        assert len(docs) == 1
+        assert docs[0].is_current is True
+        assert docs[0].verification_state == "reviewed"
+        assert docs[0].sensitivity == "internal"
+        assert docs[0].owner == "ada"
         events = list(db_session.scalars(
             select(AuditEvent).where(AuditEvent.action.like("knowledge.%"))
         ))
-        assert len(events) == 5
+        assert len(events) == 3
         assert all("mirror.corp.example" not in event.details_json for event in events)
     engine.dispose()
 
@@ -15304,6 +15283,77 @@ def test_cluster_memory_targets_global_explicit_and_tag_matched_clusters(tmp_pat
         ).json()["results"]
         assert {item["title"] for item in azure} == {"Global guidance", "Azure guidance"}
         assert {item["title"] for item in metal} == {"Global guidance", "Metal explicit guidance"}
+
+
+def test_model_discovery_endpoints_and_unified_ask_composer(tmp_path: Path) -> None:
+    credentials = MemoryCredentialStore("test-api-token")
+    provider = FakeModelProvider()
+    provider.list_models = lambda profile, api_key: ["openai/gpt-oss-120b", "meta/llama-3.3-70b", "qwen/qwen3-32b"]
+    app, settings = make_app(
+        tmp_path,
+        assignments={"ada": Role.READ_WRITE, "grace": Role.INVESTIGATOR, "vic": Role.VIEWER},
+        source=FakeAlertSource(),
+        credential_store=credentials,
+        model_provider=provider,
+    )
+    engine = build_engine(settings)
+    with Session(engine) as db_session:
+        db_session.add(ModelProfile(
+            id=1, provider_label="OpenRouter", base_url="https://models.example.test/v1",
+            chat_model="openai/gpt-oss-120b", embedding_model=None, timeout_seconds=30,
+            max_output_tokens=1200, status="ready", capabilities_json="{}", updated_by="ada",
+            is_active=True,
+        ))
+        db_session.commit()
+    engine.dispose()
+
+    with TestClient(app) as client:
+        # Admin can discover models from /settings/model
+        model_page = client.get("/settings/model?edit=1", headers={"x-forwarded-user": "ada"})
+        assert model_page.status_code == 200
+        assert 'id="fetch-provider-models"' in model_page.text
+        csrf = re.search(r'name="podpilot-csrf" content="([^"]+)"', model_page.text).group(1)
+
+        discovered = client.post(
+            "/api/v1/model-profiles/discover-models",
+            headers={"x-forwarded-user": "ada", "x-podpilot-csrf": csrf},
+            data={"base_url": "https://models.example.test/v1", "profile_id": "1"},
+        )
+        assert discovered.status_code == 200
+        assert discovered.json()["models"] == [
+            "openai/gpt-oss-120b", "meta/llama-3.3-70b", "qwen/qwen3-32b"
+        ]
+
+        # Non-admin cannot call discover-models
+        forbidden = client.post(
+            "/api/v1/model-profiles/discover-models",
+            headers={"x-forwarded-user": "grace", "x-podpilot-csrf": csrf},
+            data={"base_url": "https://models.example.test/v1", "profile_id": "1"},
+        )
+        assert forbidden.status_code == 403
+
+        # Investigator can fetch available models for the chat composer dropdown
+        available = client.get(
+            "/api/v1/model-profiles/available-models",
+            headers={"x-forwarded-user": "grace"},
+        )
+        assert available.status_code == 200
+        assert available.json()["default_model"] == "openai/gpt-oss-120b"
+        assert available.json()["models"] == [
+            "openai/gpt-oss-120b", "meta/llama-3.3-70b", "qwen/qwen3-32b"
+        ]
+        assert client.get(
+            "/api/v1/model-profiles/available-models",
+            headers={"x-forwarded-user": "vic"},
+        ).status_code == 403
+
+        # Unified Ask composer omits old eyebrow/labels and renders inline model picker
+        ask_page = client.get("/ask?new=1", headers={"x-forwarded-user": "grace"})
+        assert ask_page.status_code == 200
+        assert "Question or symptom" not in ask_page.text
+        assert "Send requests to" not in ask_page.text
+        assert 'id="chat-model-select"' in ask_page.text
+        assert "openai/gpt-oss-120b" in ask_page.text
 
 
 def test_ready_model_enriches_investigation_and_outage_falls_back(tmp_path: Path) -> None:

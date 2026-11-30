@@ -784,14 +784,12 @@ For namespaced resources, including operator-managed custom resources such as St
 and whether the bounded list was complete. A cluster-scoped read can therefore return more
 objects than an `oc get` issued after selecting one namespace.
 
-Configuration administrators can open `/memory`, test scoped lexical retrieval,
-and create cluster facts, runbooks, approved incident summaries, and product
-knowledge; revising an entry creates a new immutable version. Draft, disabled,
-expired, nonmatching, and wrong-namespace entries do not appear in results. An entry
-may select explicit clusters, require exact cluster tags, or leave both empty for global
-guidance. All required tags must match; explicit-cluster and tag matches use OR semantics.
-Restricted entries are visible only to read/write and Breakglass users and are not supplied to Ask. Assign an
-expiry to operational facts likely to drift.
+Configuration administrators can open `/memory` to create, update, or disable
+cluster facts, runbooks, incident summaries, and product knowledge entries directly
+in place. An entry may select explicit clusters, require exact cluster tags, or
+specify a namespace scope; leaving retrieval scope empty applies the entry to all
+clusters and all chats. All required tags must match; explicit-cluster and tag
+matches use OR semantics.
 
 The `0011_cluster_memory` migration creates the relational metadata/chunk tables
 and the SQLite FTS5 virtual table. The application verifies that the FTS table is

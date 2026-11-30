@@ -1963,6 +1963,38 @@ class OpenAIResponsesProvider:
         except (OSError, ssl.SSLError, ValueError) as exc:
             raise ModelProviderError("The model endpoint TLS configuration is invalid.") from exc
 
+    def list_models(self, profile: ModelProfileConfig, api_key: str) -> list[str]:
+        """List model IDs advertised by an OpenAI-compatible GET /models endpoint."""
+        bounded_profile = replace(
+            profile,
+            timeout_seconds=min(float(profile.timeout_seconds or 15.0), 15.0),
+            max_retries=0,
+        )
+        client = self._client(bounded_profile, api_key)
+        try:
+            with _model_request_context("models.list"):
+                response = client.models.list()
+        except Exception as exc:
+            raise ModelProviderError(f"Could not fetch models from provider: {exc}") from exc
+        raw_items = getattr(response, "data", None)
+        if raw_items is None and isinstance(response, dict):
+            raw_items = response.get("data")
+        ids: list[str] = []
+        seen: set[str] = set()
+        for item in raw_items or []:
+            model_id = (
+                str(item.get("id") if isinstance(item, dict) else getattr(item, "id", ""))
+                .strip()
+            )
+            if not model_id or len(model_id) > 253 or any(ch.isspace() for ch in model_id):
+                continue
+            if model_id not in seen:
+                seen.add(model_id)
+                ids.append(model_id)
+            if len(ids) >= 500:
+                break
+        return sorted(ids, key=str.casefold)
+
     def probe(self, profile: ModelProfileConfig, api_key: str) -> CapabilityReport:
         client = self._client(profile, api_key)
         reached = tls = authenticated = model = False

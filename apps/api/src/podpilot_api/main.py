@@ -40,6 +40,7 @@ from podpilot_api.knowledge import (
     ensure_knowledge_fts,
     index_document,
     knowledge_applies_to,
+    remove_document_from_index,
     search_knowledge,
 )
 from podpilot_api.markdown import (
@@ -77,6 +78,7 @@ from podpilot_api.models import (
     Cluster,
     DiagnosticCheck,
     Investigation,
+    KnowledgeChunk,
     KnowledgeDocument,
     ModelProfile,
     RemediationAction,
@@ -12217,6 +12219,7 @@ def create_app(
         *, engine, username: str, conversation_id: str, message_text: str,
         run_id: str, include_raw_response: bool = False,
         reasoning_effort: str | None = None,
+        model_override: str | None = None,
         followup_action: dict[str, object] | None = None,
         progress: ProgressReporter | None = None,
         delegated_vault: DelegatedSessionVault | None = None,
@@ -12301,8 +12304,14 @@ def create_app(
                 else None
             )
             if profile_snapshot is not None:
+                selected_chat_model = (
+                    model_override.strip()[:253]
+                    if model_override and model_override.strip() and not any(ch.isspace() for ch in model_override.strip())
+                    else profile_snapshot.chat_model
+                )
                 profile_snapshot = replace(
                     profile_snapshot,
+                    chat_model=selected_chat_model,
                     reasoning_effort=(
                         reasoning_effort
                         if reasoning_effort in _profile_reasoning_efforts(profile)
@@ -13013,6 +13022,12 @@ def create_app(
             include_raw_response = run.include_raw_response
             reasoning_effort = run.reasoning_effort
             followup_action = json.loads(run.followup_action_json or "{}")
+            progress_events = json.loads(run.progress_json or "[]")
+            model_override = (
+                str(progress_events[0].get("model_id") or "").strip() or None
+                if progress_events and isinstance(progress_events[0], dict)
+                else None
+            )
 
         async def report(phase: str, message: str) -> None:
             await _record_run_progress(engine, run_id, phase, message)
@@ -13032,6 +13047,7 @@ def create_app(
                         run_id=run_id,
                         include_raw_response=include_raw_response,
                         reasoning_effort=reasoning_effort,
+                        model_override=model_override,
                         followup_action=followup_action or None,
                         progress=report,
                         delegated_vault=application.state.delegated_vault,
@@ -13168,6 +13184,7 @@ def create_app(
         include_raw_response: bool = False,
         followup_action: dict[str, object] | None = None,
         run_id: str | None = None,
+        model_id: str | None = None,
     ) -> str:
         now = datetime.now(timezone.utc)
         _enforce_adhoc_rate_limit(
@@ -13192,7 +13209,7 @@ def create_app(
             db_session, username, active_profile
         )
         run_id = run_id or str(uuid4())
-        events = [{
+        queued_event: dict[str, object] = {
             "seq": 0,
             "phase": "queued",
             "message": (
@@ -13200,7 +13217,10 @@ def create_app(
                 "worker is available."
             ),
             "at": now.isoformat(),
-        }]
+        }
+        if model_id:
+            queued_event["model_id"] = model_id
+        events = [queued_event]
         db_session.add(AdHocMessage(
             id=str(uuid4()),
             conversation_id=conversation.id,
@@ -13651,6 +13671,7 @@ def create_app(
                 "action_model_ready": _profile_is_usable(profile),
                 "reasoning_efforts": reasoning_efforts,
                 "selected_reasoning_effort": selected_reasoning_effort,
+                "active_chat_model": profile.chat_model if profile else "",
                 "active_run": None,
                 "clusters": [_cluster_summary(item) for item in available_clusters],
                 "selected_cluster_ids": selected_cluster_ids,
@@ -13868,6 +13889,7 @@ def create_app(
                 "action_model_ready": _profile_is_usable(profile),
                 "reasoning_efforts": reasoning_efforts,
                 "selected_reasoning_effort": selected_reasoning_effort,
+                "active_chat_model": profile.chat_model if profile else "",
                 "messages_truncated": conversation.summarized_message_count > 0,
                 "adhoc_run_timeout_seconds": app_settings.adhoc_run_timeout_seconds,
                 "active_run": ({
@@ -14002,12 +14024,16 @@ def create_app(
                 delegated_session_id=delegated_session_id,
             )
             db_session.add(conversation)
+            requested_model_id = form.get("model_id", "").strip()[:253] or None
+            if requested_model_id and any(ch.isspace() for ch in requested_model_id):
+                raise HTTPException(status_code=422, detail="Model ID must not contain whitespace.")
             run_id = _queue_adhoc_run(
                 db_session,
                 conversation=conversation,
                 username=user.username,
                 message_text=message,
                 include_raw_response=include_raw_response,
+                model_id=requested_model_id,
             )
             db_session.commit()
         await _start_queued_run(request, run_id)
@@ -14058,12 +14084,16 @@ def create_app(
                     profile=_active_profile(db_session),
                     submitted=form["reasoning_effort"].strip(),
                 )
+            requested_model_id = form.get("model_id", "").strip()[:253] or None
+            if requested_model_id and any(ch.isspace() for ch in requested_model_id):
+                raise HTTPException(status_code=422, detail="Model ID must not contain whitespace.")
             run_id = _queue_adhoc_run(
                 db_session,
                 conversation=conversation,
                 username=user.username,
                 message_text=message,
                 include_raw_response=include_raw_response,
+                model_id=requested_model_id,
             )
             db_session.commit()
         await _start_queued_run(request, run_id)
@@ -15259,7 +15289,100 @@ def create_app(
             ))
             db_session.commit()
             saved_profile_id = profile.id
+        getattr(request.app.state, "discovered_models_cache", {}).clear()
         return JSONResponse({"status": "saved", "token_configured": True, "profile_id": saved_profile_id})
+
+    @app.post("/api/v1/model-profiles/discover-models")
+    async def discover_provider_models(
+        request: Request,
+        user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if not _can_manage_configuration(user):
+            raise HTTPException(status_code=403, detail="Discovering provider models requires configuration-administrator access.")
+        form = await _urlencoded(request)
+        base_url = form.get("base_url", "").strip()[:2048]
+        tls_mode = form.get("tls_mode", "system").strip() or "system"
+        custom_ca_pem = form.get("custom_ca_pem", "").strip() or None
+        api_token = form.get("api_token", "").strip()
+        profile_id_raw = form.get("profile_id", "").strip()
+        if tls_mode not in {"system", "custom_ca", "insecure", "plaintext"}:
+            raise HTTPException(status_code=422, detail="Transport security mode is invalid.")
+        try:
+            validate_model_endpoint(base_url, tls_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not api_token and profile_id_raw:
+            try:
+                pid = int(profile_id_raw)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Model profile ID is invalid.") from exc
+            with Session(request.app.state.engine) as db_session:
+                existing = db_session.get(ModelProfile, pid)
+                if existing is not None:
+                    try:
+                        api_token = await run_in_threadpool(credentials.get, existing.credential_key) or ""
+                    except CredentialStoreError as exc:
+                        raise HTTPException(status_code=503, detail="Could not read saved model API token.") from exc
+        if not api_token:
+            raise HTTPException(status_code=422, detail="Enter an API token or save the model profile before fetching models.")
+        probe_config = ModelProfileConfig(
+            provider_label="discovery",
+            base_url=base_url,
+            chat_model="discovery",
+            embedding_model=None,
+            timeout_seconds=15.0,
+            max_output_tokens=1024,
+            tls_mode=tls_mode,
+            custom_ca_pem=custom_ca_pem,
+            max_retries=0,
+        )
+        list_fn = getattr(provider, "list_models", None) or OpenAIProviderRouter().list_models
+        try:
+            models = await run_in_threadpool(list_fn, probe_config, api_token)
+        except ModelProviderError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse({"models": models, "count": len(models)})
+
+    @app.get("/api/v1/model-profiles/available-models")
+    async def available_models_for_chat(
+        request: Request,
+        user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        if not _can_ask(user):
+            raise HTTPException(status_code=403, detail="Ask PodPilot requires an authorized role.")
+        with Session(request.app.state.engine) as db_session:
+            profile = _active_profile(db_session)
+            if profile is None or not _profile_is_usable(profile):
+                return JSONResponse({"default_model": None, "models": []})
+            config_snapshot = _profile_config(profile)
+            profile_id = profile.id
+            credential_key = profile.credential_key
+            default_model = profile.chat_model
+        cache = getattr(request.app.state, "discovered_models_cache", None)
+        if cache is None:
+            cache = {}
+            request.app.state.discovered_models_cache = cache
+        cache_key = (profile_id, config_snapshot.base_url)
+        now_ts = asyncio.get_running_loop().time()
+        cached = cache.get(cache_key)
+        if cached and now_ts - cached[0] < 60.0:
+            models = list(cached[1])
+        else:
+            models = [default_model]
+            try:
+                api_key = await run_in_threadpool(credentials.get, credential_key)
+                if api_key:
+                    list_fn = getattr(provider, "list_models", None) or OpenAIProviderRouter().list_models
+                    discovered = await run_in_threadpool(list_fn, config_snapshot, api_key)
+                    if discovered:
+                        models = discovered
+            except (CredentialStoreError, ModelProviderError):
+                models = [default_model]
+            if default_model and default_model not in models:
+                models = [default_model, *models]
+            cache[cache_key] = (now_ts, list(models))
+        return JSONResponse({"default_model": default_model, "models": models})
 
     @app.post("/api/v1/model-profiles/{profile_id}/probe")
     @app.post("/api/v1/model-profile/probe")
@@ -15449,58 +15572,23 @@ def create_app(
         if not _can_manage_configuration(user):
             raise HTTPException(status_code=403, detail="Cluster memory requires configuration-administrator access.")
         csrf_token, csrf_is_new = _csrf_token(request)
-        query = request.query_params.get("q", "").strip()[:500]
-        namespace = request.query_params.get("namespace", "").strip()[:253] or None
         edit_id = request.query_params.get("edit", "").strip()
-        preview_cluster_id = request.query_params.get("cluster_id", SYSTEM_CLUSTER_ID).strip()
         with Session(request.app.state.engine) as db_session:
             clusters = list(db_session.scalars(select(Cluster).order_by(Cluster.name)))
-            preview_cluster = next((item for item in clusters if item.id == preview_cluster_id), None)
-            if preview_cluster is None:
-                preview_cluster = next((item for item in clusters if item.id == SYSTEM_CLUSTER_ID), None)
-            assert preview_cluster is not None
             document_query = select(KnowledgeDocument).where(KnowledgeDocument.is_current.is_(True))
             if user.role < Role.READ_WRITE:
-                document_query = document_query.where(
-                    KnowledgeDocument.sensitivity != "restricted",
-                    KnowledgeDocument.is_enabled.is_(True),
-                    KnowledgeDocument.verification_state == "reviewed",
-                    (KnowledgeDocument.expires_at.is_(None))
-                    | (KnowledgeDocument.expires_at > datetime.now(timezone.utc)),
-                )
-                if namespace:
-                    document_query = document_query.where(
-                        (KnowledgeDocument.namespace.is_(None))
-                        | (KnowledgeDocument.namespace == namespace)
-                    )
-                else:
-                    document_query = document_query.where(KnowledgeDocument.namespace.is_(None))
+                document_query = document_query.where(KnowledgeDocument.sensitivity != "restricted")
             documents = list(db_session.scalars(
                 document_query
                 .order_by(KnowledgeDocument.title, KnowledgeDocument.created_at.desc())
             ))
-            if user.role < Role.READ_WRITE:
-                preview_tags = json.loads(preview_cluster.tags_json or "{}")
-                documents = [item for item in documents if knowledge_applies_to(
-                    target_cluster_ids_json=item.target_cluster_ids_json,
-                    target_tags_json=item.target_tags_json,
-                    cluster_id=preview_cluster.id,
-                    cluster_tags=preview_tags,
-                )]
             selected = next((item for item in documents if item.id == edit_id), None)
-            results = search_knowledge(
-                db_session, query=query, cluster_id=preview_cluster.id,
-                cluster_tags=json.loads(preview_cluster.tags_json or "{}"),
-                namespace=namespace, include_restricted=user.role >= Role.READ_WRITE,
-            ) if query else []
             recent_conversations = recent_conversations_for(db_session, user.username)
         response = templates.TemplateResponse(
             request=request,
             name="cluster_memory.html",
             context={
                 "user": user, "documents": documents, "selected": selected,
-                "results": results, "query": query, "namespace": namespace or "",
-                "cluster_id": preview_cluster.id, "cluster_name": preview_cluster.name,
                 "clusters": [_cluster_summary(item) for item in clusters],
                 "recent_conversations": recent_conversations,
                 "selected_target_ids": (
@@ -15555,8 +15643,8 @@ def create_app(
         logical_id = form.get("logical_id", "").strip()
         title = redact_text(form.get("title", "").strip())[:253]
         content = redact_text(form.get("content", "").strip())
-        source = redact_text(form.get("source", "").strip())[:512]
-        source_type = form.get("source_type", "cluster_fact").strip()
+        source = redact_text(form.get("source", "").strip())[:512] or "Cluster memory"
+        source_type = form.get("source_type", "cluster_fact").strip() or "cluster_fact"
         try:
             target_cluster_ids = list(dict.fromkeys(
                 str(item) for item in json.loads(form.get("target_cluster_ids_json", "[]"))
@@ -15574,32 +15662,15 @@ def create_app(
             ]
         cluster_id = target_cluster_ids[0] if target_cluster_ids else "*"
         namespace = form.get("namespace", "").strip()[:253] or None
-        resource_kind = form.get("resource_kind", "").strip()[:128] or None
-        resource_name = form.get("resource_name", "").strip()[:253] or None
-        owner = form.get("owner", user.username).strip()[:253]
-        verification_state = form.get("verification_state", "draft").strip()
-        sensitivity = form.get("sensitivity", "internal").strip()
-        expires_text = form.get("expires_at", "").strip()
-        if not title or not source or not owner:
-            raise HTTPException(status_code=422, detail="Title, source, and owner are required.")
+        owner = form.get("owner", "").strip()[:253] or user.username
+        if not title:
+            raise HTTPException(status_code=422, detail="Title is required.")
         if not content or len(content) > 100_000:
             raise HTTPException(status_code=422, detail="Content must be between 1 and 100,000 characters.")
         if source_type not in {"runbook", "cluster_fact", "incident_summary", "product_knowledge"}:
             raise HTTPException(status_code=422, detail="Knowledge source type is invalid.")
-        if verification_state not in {"draft", "reviewed"}:
-            raise HTTPException(status_code=422, detail="Verification state must be draft or reviewed.")
-        if sensitivity not in {"internal", "restricted"}:
-            raise HTTPException(status_code=422, detail="Sensitivity must be internal or restricted.")
-        try:
-            expires_at = (
-                datetime.fromisoformat(expires_text).replace(tzinfo=timezone.utc)
-                if expires_text else None
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail="Expiry must be an ISO date.") from exc
         now = datetime.now(timezone.utc)
-        if expires_at is not None and expires_at <= now:
-            raise HTTPException(status_code=422, detail="Expiry must be in the future.")
+        content_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
         with Session(request.app.state.engine) as db_session:
             if target_cluster_ids:
                 target_count = db_session.scalar(
@@ -15607,47 +15678,64 @@ def create_app(
                 ) or 0
                 if target_count != len(target_cluster_ids):
                     raise HTTPException(status_code=422, detail="One or more knowledge cluster targets do not exist.")
-            previous = None
             if logical_id:
-                previous = db_session.scalar(select(KnowledgeDocument).where(
+                document = db_session.scalar(select(KnowledgeDocument).where(
                     KnowledgeDocument.logical_id == logical_id,
                     KnowledgeDocument.is_current.is_(True),
                 ))
-                if previous is None:
+                if document is None:
                     raise HTTPException(status_code=404, detail="Knowledge entry not found.")
-                previous.is_current = False
-                version = previous.version + 1
+                if document.sensitivity == "restricted" and user.role < Role.READ_WRITE:
+                    raise HTTPException(status_code=403, detail="Updating a restricted memory entry requires read/write access.")
+                remove_document_from_index(db_session, document.id)
+                db_session.execute(delete(KnowledgeChunk).where(KnowledgeChunk.document_id == document.id))
+                document.title = title
+                document.content = content
+                document.source = source
+                document.source_type = source_type
+                document.cluster_id = cluster_id
+                document.target_cluster_ids_json = json.dumps(target_cluster_ids, sort_keys=True)
+                document.target_tags_json = json.dumps(target_tags, sort_keys=True)
+                document.namespace = namespace
+                document.resource_kind = None
+                document.resource_name = None
+                document.owner = owner
+                document.verification_state = "reviewed"
+                document.sensitivity = "internal"
+                document.review_at = now
+                document.expires_at = None
+                document.content_sha256 = content_sha256
+                action = "knowledge.update"
             else:
                 logical_id = str(uuid4())
-                version = 1
-            document = KnowledgeDocument(
-                id=str(uuid4()), logical_id=logical_id, version=version,
-                created_at=now, created_by=user.username, title=title, content=content,
-                source=source, source_type=source_type, cluster_id=cluster_id,
-                target_cluster_ids_json=json.dumps(target_cluster_ids, sort_keys=True),
-                target_tags_json=json.dumps(target_tags, sort_keys=True),
-                namespace=namespace, resource_kind=resource_kind, resource_name=resource_name,
-                owner=owner, verification_state=verification_state, sensitivity=sensitivity,
-                review_at=now if verification_state == "reviewed" else None,
-                expires_at=expires_at, is_enabled=True, is_current=True,
-                content_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
-            )
-            db_session.add(document)
+                document = KnowledgeDocument(
+                    id=str(uuid4()), logical_id=logical_id, version=1,
+                    created_at=now, created_by=user.username, title=title, content=content,
+                    source=source, source_type=source_type, cluster_id=cluster_id,
+                    target_cluster_ids_json=json.dumps(target_cluster_ids, sort_keys=True),
+                    target_tags_json=json.dumps(target_tags, sort_keys=True),
+                    namespace=namespace, resource_kind=None, resource_name=None,
+                    owner=owner, verification_state="reviewed", sensitivity="internal",
+                    review_at=now, expires_at=None, is_enabled=True, is_current=True,
+                    content_sha256=content_sha256,
+                )
+                db_session.add(document)
+                action = "knowledge.create"
             db_session.flush()
             index_document(db_session, document)
             db_session.add(AuditEvent(
                 actor=user.username,
-                action="knowledge.create" if version == 1 else "knowledge.revise",
+                action=action,
                 outcome="saved",
                 details_json=json.dumps({
                     "document_id": document.id, "logical_id": logical_id,
-                    "version": version, "source_type": source_type,
+                    "source_type": source_type,
                     "target_cluster_ids": target_cluster_ids,
                     "target_tag_keys": sorted(target_tags), "namespace": namespace,
-                    "verification_state": verification_state, "sensitivity": sensitivity,
                 }, sort_keys=True),
             ))
             document_id = document.id
+            version = document.version
             db_session.commit()
         return JSONResponse({
             "status": "saved", "document_id": document_id,
@@ -15670,13 +15758,14 @@ def create_app(
             document = db_session.get(KnowledgeDocument, document_id)
             if document is None or not document.is_current:
                 raise HTTPException(status_code=404, detail="Knowledge entry not found.")
+            if document.sensitivity == "restricted" and user.role < Role.READ_WRITE:
+                raise HTTPException(status_code=403, detail="Updating a restricted memory entry requires read/write access.")
             document.is_enabled = enabled
             db_session.add(AuditEvent(
                 actor=user.username, action="knowledge.status",
                 outcome="enabled" if enabled else "disabled",
                 details_json=json.dumps({
                     "document_id": document.id, "logical_id": document.logical_id,
-                    "version": document.version,
                 }, sort_keys=True),
             ))
             db_session.commit()
