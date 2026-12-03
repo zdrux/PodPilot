@@ -1147,8 +1147,42 @@ def test_strip_reasoning_tokens_removes_gemma_channel_and_think_blocks() -> None
         strip_reasoning_tokens("<think>internal reasoning</think>\nFinal answer.")
         == "Final answer."
     )
+    assert (
+        strip_reasoning_tokens("<channel|>| Name | Status |\n| --- | --- |\n| master-0 | Ready |")
+        == "| Name | Status |\n| --- | --- |\n| master-0 | Ready |"
+    )
     assert strip_reasoning_tokens("Plain answer.") == "Plain answer."
     assert strip_reasoning_tokens(None) is None
+
+
+def test_strip_leaked_finish_payload_removes_trailing_json_and_table() -> None:
+    from podpilot_api.model_provider import strip_leaked_finish_payload
+
+    leaked_json = (
+        "Master nodes in Retail UAT Central:\n\n"
+        "| NAME | READY |\n| --- | --- |\n| master-0 | True |\n\n"
+        "---\n"
+        "*Investigation completed — no further safe reads are required.*\n\n"
+        '{"answer": "Master nodes...", "stop_reason": "complete", "unresolved_safe_reads": []}'
+    )
+    assert strip_leaked_finish_payload(leaked_json) == (
+        "Master nodes in Retail UAT Central:\n\n"
+        "| NAME | READY |\n| --- | --- |\n| master-0 | True |"
+    )
+
+    leaked_table = (
+        "All master nodes are Ready.\n\n"
+        "---\n"
+        "| PROPERTY | VALUE |\n"
+        "| --- | --- |\n"
+        "| answer | All master nodes are Ready. |\n"
+        '| stop_reason | "complete" |\n'
+        "| unresolved_safe_reads | [] |"
+    )
+    assert strip_leaked_finish_payload(leaked_table) == "All master nodes are Ready."
+
+    normal_text = "Normal response with no leaked payload."
+    assert strip_leaked_finish_payload(normal_text) == normal_text
 
 
 def test_chat_completions_schema_failure_names_contract_without_echoing_content() -> None:

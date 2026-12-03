@@ -75,6 +75,8 @@ from podpilot_api.model_provider import (
     ResourceFieldFilterSemantics,
     capture_model_diagnostics,
     capture_raw_model_responses,
+    strip_leaked_finish_payload,
+    strip_reasoning_tokens,
     summarize_model_diagnostics,
     validate_model_endpoint,
 )
@@ -11445,9 +11447,12 @@ def create_app(
                         raise ValueError(
                             "stop_reason must be complete, blocked, or budget_exhausted"
                         )
-                    finish_answer = chat_redact(str(
-                        finish_arguments.get("answer") or ""
-                    )).strip()
+                    finish_answer = chat_redact(
+                        strip_leaked_finish_payload(
+                            strip_reasoning_tokens(str(finish_arguments.get("answer") or ""))
+                        )
+                        or ""
+                    ).strip()
                     raw_unresolved = finish_arguments.get("unresolved_safe_reads")
                     if not isinstance(raw_unresolved, list):
                         raise ValueError("unresolved_safe_reads must be an array")
@@ -15553,20 +15558,30 @@ def create_app(
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
         now = datetime.now(timezone.utc)
+        effective_custom_ca_pem = custom_ca_pem if tls_mode == "custom_ca" else None
         with Session(request.app.state.engine) as db_session:
             profile = db_session.get(ModelProfile, profile_id) if profile_id else None
+            is_new_profile = profile is None
             if profile is None:
                 profile = ModelProfile(
                     updated_by=user.username, credential_key=credential_key,
                     is_active=db_session.scalar(select(func.count(ModelProfile.id))) == 0,
                 )
+            connection_changed = is_new_profile or bool(token) or any((
+                profile.base_url != base_url,
+                profile.chat_model != chat_model,
+                profile.embedding_model != embedding_model,
+                profile.api_type != api_type,
+                profile.tls_mode != tls_mode,
+                (profile.custom_ca_pem or None) != (effective_custom_ca_pem or None),
+            ))
             profile.provider_label = provider_label
             profile.base_url = base_url
             profile.chat_model = chat_model
             profile.embedding_model = embedding_model
             profile.api_type = api_type
             profile.tls_mode = tls_mode
-            profile.custom_ca_pem = custom_ca_pem if tls_mode == "custom_ca" else None
+            profile.custom_ca_pem = effective_custom_ca_pem
             profile.context_window_tokens = context_window_tokens
             profile.protocol_reserve_tokens = protocol_reserve_tokens
             profile.incident_policy_json = incident_policy.model_dump_json()
@@ -15580,18 +15595,19 @@ def create_app(
             profile.timeout_seconds = timeout_seconds
             profile.max_retries = max_retries
             profile.max_output_tokens = max_output_tokens
-            profile.status = "not_tested"
-            profile.capabilities_json = "{}"
-            profile.last_error = None
-            profile.last_probe_diagnostics_json = "{}"
-            profile.last_probe_at = None
+            if connection_changed:
+                profile.status = "not_tested"
+                profile.capabilities_json = "{}"
+                profile.last_error = None
+                profile.last_probe_diagnostics_json = "{}"
+                profile.last_probe_at = None
             profile.updated_by = user.username
             profile.updated_at = now
             db_session.add(profile)
             db_session.add(AuditEvent(
                 actor=user.username,
                 action="model_profile.save",
-                outcome="not_tested",
+                outcome=profile.status,
                 details_json=json.dumps({
                     "provider_label": provider_label,
                     "base_url": base_url,

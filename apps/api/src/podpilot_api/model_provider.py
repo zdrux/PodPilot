@@ -143,8 +143,23 @@ def _enforce_model_window(profile: ModelProfileConfig, request: httpx.Request) -
 _REASONING_CHANNEL_PATTERN = re.compile(
     r"<\|channel>thought\b.*?<channel\|>", re.DOTALL | re.IGNORECASE
 )
+_REASONING_STRAY_CHANNEL_PATTERN = re.compile(
+    r"(?:<\|channel>(?:thought\b)?|<channel\|>)", re.IGNORECASE
+)
 _REASONING_THINK_PATTERN = re.compile(
     r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE
+)
+_TRAILING_SEPARATOR_PATTERN = re.compile(
+    r"(?:\n\s*---+\s*)?(?:\n\s*\*?Investigation completed[^\n]*\*?\s*)?$",
+    re.IGNORECASE,
+)
+_LEAKED_FINISH_FENCE_PATTERN = re.compile(
+    r"```(?:json)?\s*(\{[\s\S]*?\})\s*```\s*$",
+    re.IGNORECASE,
+)
+_LEAKED_FINISH_TABLE_PATTERN = re.compile(
+    r"\n+\s*\|[^\n]*\|\s*\n\s*\|[-:\s|]+\|\s*\n(?:[^\n]*\|[^\n]*\n?)*$",
+    re.IGNORECASE,
 )
 
 
@@ -153,10 +168,67 @@ def strip_reasoning_tokens(text: str | None) -> str | None:
     if text is None:
         return None
     cleaned = _REASONING_CHANNEL_PATTERN.sub("", text)
+    cleaned = _REASONING_STRAY_CHANNEL_PATTERN.sub("", cleaned)
     cleaned = _REASONING_THINK_PATTERN.sub("", cleaned)
     if cleaned != text:
         cleaned = cleaned.lstrip()
     return cleaned
+
+
+def _is_leaked_finish_payload(obj: object) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    return "stop_reason" in obj and "unresolved_safe_reads" in obj
+
+
+def strip_leaked_finish_payload(text: str | None) -> str | None:
+    """Remove trailing leaked finish_investigation JSON or table payloads from prose."""
+    if text is None:
+        return None
+    cleaned = text.rstrip()
+    if "stop_reason" not in cleaned or "unresolved_safe_reads" not in cleaned:
+        return text
+
+    # 1. Trailing fenced JSON block containing finish_investigation fields.
+    fenced = _LEAKED_FINISH_FENCE_PATTERN.search(cleaned)
+    if fenced:
+        try:
+            parsed = json.loads(fenced.group(1))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            parsed = None
+        if _is_leaked_finish_payload(parsed):
+            prefix = _TRAILING_SEPARATOR_PATTERN.sub("", cleaned[:fenced.start()].rstrip()).rstrip()
+            if prefix:
+                return prefix
+            if isinstance(parsed.get("answer"), str) and parsed["answer"].strip():
+                return parsed["answer"].strip()
+
+    # 2. Trailing raw JSON object containing finish_investigation fields.
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"\{", cleaned):
+        start = match.start()
+        try:
+            parsed, end = decoder.raw_decode(cleaned, start)
+        except json.JSONDecodeError:
+            continue
+        if cleaned[end:].strip() == "" and _is_leaked_finish_payload(parsed):
+            prefix = _TRAILING_SEPARATOR_PATTERN.sub("", cleaned[:start].rstrip()).rstrip()
+            if prefix:
+                return prefix
+            if isinstance(parsed.get("answer"), str) and parsed["answer"].strip():
+                return parsed["answer"].strip()
+            break
+
+    # 3. Trailing Markdown table echoing stop_reason / unresolved_safe_reads.
+    table_match = _LEAKED_FINISH_TABLE_PATTERN.search(cleaned)
+    if table_match:
+        table_text = table_match.group(0)
+        if "stop_reason" in table_text and "unresolved_safe_reads" in table_text:
+            prefix = _TRAILING_SEPARATOR_PATTERN.sub("", cleaned[:table_match.start()].rstrip()).rstrip()
+            if prefix:
+                return prefix
+
+    return text
 
 
 def _responses_reasoning(profile: ModelProfileConfig) -> dict[str, object]:
@@ -2763,7 +2835,11 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                 detail, failure_type=failure_type, failure=failure,
             ) from exc
         message = response.choices[0].message
-        cleaned_content = strip_reasoning_tokens(str(message.content)) if message.content else None
+        cleaned_content = (
+            strip_leaked_finish_payload(strip_reasoning_tokens(str(message.content)))
+            if message.content
+            else None
+        )
         calls = tuple(
             AgentToolCall(
                 id=str(call.id),
@@ -2843,7 +2919,11 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                 detail, failure_type=failure_type, failure=failure,
             ) from exc
         message = response.choices[0].message
-        cleaned_content = strip_reasoning_tokens(str(message.content)) if message.content else None
+        cleaned_content = (
+            strip_leaked_finish_payload(strip_reasoning_tokens(str(message.content)))
+            if message.content
+            else None
+        )
         return AgentStep(
             assistant_message={"role": "assistant", "content": cleaned_content},
             content=cleaned_content or None,
