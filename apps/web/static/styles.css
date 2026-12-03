@@ -3469,7 +3469,7 @@ html[data-theme] .ask-thread .chat-message > *:not(.chat-meta) {
 html[data-theme] .ask-thread .chat-meta {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
+  align-items: flex-start;
   gap: 4px 12px;
   margin-bottom: 10px;
   padding-top: 0;

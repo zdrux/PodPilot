@@ -711,7 +711,6 @@ window.PodPilotPage.register("app.js", (page) => {
       }
     } catch (_e) { /* optional */ }
     if (!pending || pending.path !== window.location.pathname || Date.now() - Number(pending.at || 0) > 15000) return;
-    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const thread = document.querySelector(".ask-thread");
     const messages = thread ? Array.from(thread.querySelectorAll(".chat-message.chat-assistant:not(.chat-pending)")) : [];
     const latest = messages[messages.length - 1];
