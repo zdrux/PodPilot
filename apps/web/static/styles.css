@@ -3421,3 +3421,74 @@ html[data-theme] .ask-page .operation-event.operation-write > .operation-event-b
   0%, 100% { opacity: 1; }
   50% { opacity: .2; }
 }
+
+/* Unified responsive Ask column: thread, tables, and composer share exact left/right edges */
+:root {
+  --ask-column-max: clamp(760px, 78vw, 1280px);
+  --ask-column-gutter: clamp(18px, 2.2vw, 32px);
+}
+html[data-theme] .ask-thread {
+  padding: 6px 0 18px;
+}
+html[data-theme] .ask-thread .chat-message {
+  display: block;
+  width: 100%;
+  max-width: var(--ask-column-max);
+  margin: 0 auto;
+  padding: 20px var(--ask-column-gutter) 22px;
+}
+html[data-theme] .ask-thread .chat-message > *:not(.chat-meta) {
+  grid-column: auto;
+}
+html[data-theme] .ask-thread .chat-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-bottom: 10px;
+  padding-top: 0;
+}
+html[data-theme] .ask-thread .chat-meta strong {
+  flex-basis: auto;
+}
+html[data-theme] .ask-thread .chat-meta .message-model-diagnostics {
+  margin-top: 0;
+}
+html[data-theme] .ask-thread .chat-meta .message-model-diagnostics[open] {
+  flex-basis: 100%;
+  margin-top: 8px;
+  max-width: 540px;
+}
+html[data-theme] .ask-thread .chat-message:not(:last-child)::after {
+  left: var(--ask-column-gutter);
+  right: var(--ask-column-gutter);
+}
+html[data-theme] .ask-thread .context-divider,
+.ask-thread .incident-handoff-context {
+  width: 100%;
+  max-width: var(--ask-column-max);
+  margin-left: auto;
+  margin-right: auto;
+  padding-inline: var(--ask-column-gutter);
+}
+.ask-composer .chat-form {
+  width: 100% !important;
+  max-width: var(--ask-column-max) !important;
+  margin: 0 auto !important;
+  padding: 0 var(--ask-column-gutter) !important;
+}
+.chat-message.is-streaming-reply::before {
+  left: calc(var(--ask-column-gutter) - 12px);
+}
+@media (max-width: 720px) {
+  :root {
+    --ask-column-gutter: 14px;
+  }
+  html[data-theme] .ask-thread {
+    padding: 12px 0 18px;
+  }
+  html[data-theme] .ask-thread .chat-message {
+    width: calc(100% - (var(--ask-column-gutter) * 2));
+    padding: 16px;
+  }
+}
