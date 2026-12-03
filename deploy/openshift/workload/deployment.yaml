@@ -251,6 +251,8 @@ spec:
               value: sqlite:////var/lib/podpilot/podpilot.db
             - name: PODPILOT_AUTH_MODE
               value: delegated
+            - name: FORWARDED_ALLOW_IPS
+              value: "*"
             - name: PODPILOT_MODEL_CREDENTIAL_STORE
               value: kubernetes
             - name: PODPILOT_POC_MODE
