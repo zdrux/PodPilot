@@ -3244,15 +3244,24 @@ html[data-theme] .ask-page .operation-event.operation-write > .operation-event-b
   color: var(--theme-text, var(--text));
   background: color-mix(in srgb, var(--theme-border, var(--border)) 35%, transparent);
 }
+.composer-inline-select {
+  display: inline-flex;
+  align-items: center;
+  margin: 0 !important;
+  padding: 0;
+}
 .composer-inline-select select {
+  height: 30px;
   min-height: 30px;
-  padding: 2px 8px;
+  margin: 0 !important;
+  padding: 0 8px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
   color: var(--theme-text, var(--text));
   font-size: 12px;
   font-weight: 500;
+  line-height: 1;
   cursor: pointer;
 }
 .composer-inline-select select:hover {
@@ -3371,15 +3380,32 @@ html[data-theme] .ask-page .operation-event.operation-write > .operation-event-b
   .ask-thread, .ask-composer .chat-form { padding-inline: 14px !important; }
 }
 
-/* Streaming reply typing animation & subtle visual flare */
+/* Streaming reply Letter Fade-In & staggered row reveal */
 .stream-block-hidden {
   display: none !important;
 }
+.stream-char-fade {
+  display: inline;
+  animation: streamCharFadeIn 190ms ease-out both;
+}
+@keyframes streamCharFadeIn {
+  from {
+    opacity: 0;
+    filter: blur(2px);
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0);
+    transform: translateY(0);
+  }
+}
+.stream-row-fade,
 .stream-block-visible {
-  animation: streamBlockFadeIn .22s ease-out both;
+  animation: streamBlockFadeIn 220ms cubic-bezier(.22, 1, .36, 1) both;
 }
 @keyframes streamBlockFadeIn {
-  from { opacity: 0; transform: translateY(5px); }
+  from { opacity: 0; transform: translateY(6px); }
   to { opacity: 1; transform: translateY(0); }
 }
 .chat-message.is-streaming-reply {

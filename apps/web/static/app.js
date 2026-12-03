@@ -693,18 +693,14 @@ window.PodPilotPage.register("app.js", (page) => {
     });
   }
   const actionModeNotice = document.querySelector("[data-action-mode-notice]");
-  const streamPreferenceKey = "podpilot-stream-responses";
-  const streamAnimateKey = "podpilot-animate-latest-reply";
-  const isStreamingEnabled = () => {
-    try { return window.localStorage.getItem(streamPreferenceKey) !== "false"; } catch (_e) { return true; }
+  const softNavigate = (url) => {
+    if (typeof window.PodPilotPage?.navigate === "function") {
+      void window.PodPilotPage.navigate(url);
+    } else {
+      window.location.assign(url);
+    }
   };
-  const streamToggle = adhocForm?.querySelector("[data-stream-response-toggle]");
-  if (streamToggle) {
-    streamToggle.checked = isStreamingEnabled();
-    streamToggle.addEventListener("change", () => {
-      try { window.localStorage.setItem(streamPreferenceKey, String(streamToggle.checked)); } catch (_e) { /* optional */ }
-    });
-  }
+  const streamAnimateKey = "podpilot-animate-latest-reply";
   const animateLatestAssistantReply = () => {
     let pending = null;
     try {
@@ -715,7 +711,7 @@ window.PodPilotPage.register("app.js", (page) => {
       }
     } catch (_e) { /* optional */ }
     if (!pending || pending.path !== window.location.pathname || Date.now() - Number(pending.at || 0) > 15000) return;
-    if (!isStreamingEnabled() || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const thread = document.querySelector(".ask-thread");
     const messages = thread ? Array.from(thread.querySelectorAll(".chat-message.chat-assistant:not(.chat-pending)")) : [];
     const latest = messages[messages.length - 1];
@@ -725,99 +721,162 @@ window.PodPilotPage.register("app.js", (page) => {
     if (!blocks.length) return;
 
     const steps = [];
+    const restoreNodes = [];
     let totalChars = 0;
+
     blocks.forEach((block) => {
       if (block.classList.contains("chat-markdown")) {
         const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
         const textEntries = [];
         let node = walker.nextNode();
         while (node) {
-          if (node.nodeValue && node.nodeValue.length > 0) {
-            textEntries.push({node, full: node.nodeValue});
+          if (node.nodeValue && node.nodeValue.length > 0 && !node.parentElement?.closest("table, pre")) {
+            const parentEl = node.parentElement;
+            const isInlineCode = Boolean(parentEl && parentEl.tagName === "CODE" && !parentEl.closest("pre"));
+            textEntries.push({node, full: node.nodeValue, isInlineCode, parentEl});
             totalChars += node.nodeValue.length;
-            node.nodeValue = "";
           }
           node = walker.nextNode();
         }
-        if (textEntries.length) {
-          block.classList.add("stream-block-hidden");
-          steps.push({kind: "text", block, entries: textEntries});
-        }
-      } else {
+        const tableRows = Array.from(block.querySelectorAll("tbody tr"));
+        const preBlocks = Array.from(block.querySelectorAll("pre"));
+        textEntries.forEach((entry) => {
+          if (entry.isInlineCode && entry.parentEl) {
+            entry.parentEl.classList.add("stream-block-hidden");
+          } else {
+            const host = document.createElement("span");
+            host.className = "stream-text-host";
+            entry.node.parentNode?.insertBefore(host, entry.node);
+            entry.node.nodeValue = "";
+            entry.host = host;
+            restoreNodes.push({host, node: entry.node, full: entry.full});
+          }
+        });
+        tableRows.forEach((row) => row.classList.add("stream-block-hidden"));
+        preBlocks.forEach((pre) => pre.classList.add("stream-block-hidden"));
         block.classList.add("stream-block-hidden");
-        steps.push({kind: "reveal", block});
+        steps.push({kind: "markdown", block, entries: textEntries, tableRows, preBlocks});
+      } else {
+        const tableRows = Array.from(block.querySelectorAll("tbody tr"));
+        tableRows.forEach((row) => row.classList.add("stream-block-hidden"));
+        block.classList.add("stream-block-hidden");
+        steps.push({kind: "reveal", block, tableRows});
       }
     });
     if (!steps.length) return;
 
     latest.classList.add("is-streaming-reply");
-    const cursor = document.createElement("span");
-    cursor.className = "stream-typing-cursor";
-    cursor.setAttribute("aria-hidden", "true");
 
-    // Adaptive typing cadence: snappy on short replies, capped around ~2.8s on long replies
-    const charsPerFrame = Math.max(3, Math.min(28, Math.ceil(totalChars / 150)));
+    // Option #1: Letter Fade-In (adaptive 2-char micro-chunks, capped ~2.4s on very long replies)
+    const chunkSize = totalChars > 900 ? Math.min(8, Math.ceil(totalChars / 180)) : 2;
+    const chunksPerFrame = totalChars > 600 ? 2 : 1;
     let stepIndex = 0;
     let entryIndex = 0;
     let charIndex = 0;
+    let rowIndex = 0;
+    let preIndex = 0;
     let frameId = 0;
+    let lastRowAt = 0;
     let finished = false;
+
+    const cleanupSpans = () => {
+      restoreNodes.forEach(({host, node, full}) => {
+        node.nodeValue = full;
+        host.remove();
+      });
+      latest.querySelectorAll(".stream-block-hidden").forEach((el) => el.classList.remove("stream-block-hidden"));
+      latest.classList.remove("is-streaming-reply");
+    };
 
     const finishImmediately = () => {
       if (finished) return;
       finished = true;
       if (frameId) window.cancelAnimationFrame(frameId);
-      cursor.remove();
-      steps.forEach((step) => {
-        step.block.classList.remove("stream-block-hidden");
-        step.block.classList.add("stream-block-visible");
-        if (step.kind === "text") {
-          step.entries.forEach((entry) => { entry.node.nodeValue = entry.full; });
-        }
-      });
-      latest.classList.remove("is-streaming-reply");
+      cleanupSpans();
       latest.removeEventListener("click", finishImmediately);
     };
 
     latest.addEventListener("click", finishImmediately, {once: true});
     page.cleanup(finishImmediately);
 
-    const tick = () => {
+    const tick = (now) => {
       if (finished) return;
-      const follow = thread ? (thread.scrollHeight - thread.scrollTop - thread.clientHeight) < 80 : false;
-      let budget = charsPerFrame;
-      while (budget > 0 && stepIndex < steps.length) {
-        const step = steps[stepIndex];
-        step.block.classList.remove("stream-block-hidden");
-        step.block.classList.add("stream-block-visible");
-        if (step.kind === "reveal") {
-          stepIndex += 1;
-          budget -= Math.max(6, Math.floor(charsPerFrame / 2));
-          continue;
+      const follow = thread ? (thread.scrollHeight - thread.scrollTop - thread.clientHeight) < 90 : false;
+      const step = steps[stepIndex];
+      if (!step) {
+        finishImmediately();
+        return;
+      }
+      step.block.classList.remove("stream-block-hidden");
+
+      if (step.kind === "reveal") {
+        if (!step.block.classList.contains("stream-row-fade")) {
+          step.block.classList.add("stream-row-fade");
+          lastRowAt = now;
         }
-        const entry = step.entries[entryIndex];
-        const remaining = entry.full.length - charIndex;
-        const take = Math.min(budget, remaining);
-        charIndex += take;
-        budget -= take;
-        entry.node.nodeValue = entry.full.slice(0, charIndex);
-        if (entry.node.parentNode) {
-          entry.node.parentNode.insertBefore(cursor, entry.node.nextSibling);
-        }
-        if (charIndex >= entry.full.length) {
-          entryIndex += 1;
-          charIndex = 0;
-          if (entryIndex >= step.entries.length) {
-            stepIndex += 1;
-            entryIndex = 0;
+        if (step.tableRows && rowIndex < step.tableRows.length) {
+          if (now - lastRowAt >= 55) {
+            const row = step.tableRows[rowIndex++];
+            row.classList.remove("stream-block-hidden");
+            row.classList.add("stream-row-fade");
+            lastRowAt = now;
           }
+        } else {
+          stepIndex += 1;
+          rowIndex = 0;
+        }
+      } else {
+        if (entryIndex < step.entries.length) {
+          for (let c = 0; c < chunksPerFrame && entryIndex < step.entries.length; c += 1) {
+            const entry = step.entries[entryIndex];
+            if (entry.isInlineCode && entry.parentEl) {
+              entry.parentEl.classList.remove("stream-block-hidden");
+              entry.parentEl.classList.add("stream-char-fade");
+              entryIndex += 1;
+              charIndex = 0;
+              continue;
+            }
+            const nextSlice = entry.full.slice(charIndex, charIndex + chunkSize);
+            if (nextSlice) {
+              const span = document.createElement("span");
+              span.className = "stream-char-fade";
+              span.textContent = nextSlice;
+              entry.host?.appendChild(span);
+            }
+            charIndex += chunkSize;
+            if (charIndex >= entry.full.length) {
+              entryIndex += 1;
+              charIndex = 0;
+            }
+          }
+        } else if (preIndex < step.preBlocks.length) {
+          if (now - lastRowAt >= 70) {
+            const pre = step.preBlocks[preIndex++];
+            pre.classList.remove("stream-block-hidden");
+            pre.classList.add("stream-row-fade");
+            lastRowAt = now;
+          }
+        } else if (rowIndex < step.tableRows.length) {
+          if (now - lastRowAt >= 55) {
+            const row = step.tableRows[rowIndex++];
+            row.classList.remove("stream-block-hidden");
+            row.classList.add("stream-row-fade");
+            lastRowAt = now;
+          }
+        } else {
+          stepIndex += 1;
+          entryIndex = 0;
+          charIndex = 0;
+          rowIndex = 0;
+          preIndex = 0;
         }
       }
+
       if (follow && thread) thread.scrollTop = thread.scrollHeight;
       if (stepIndex < steps.length) {
         frameId = window.requestAnimationFrame(tick);
       } else {
-        finishImmediately();
+        window.setTimeout(finishImmediately, 220);
       }
     };
     frameId = window.requestAnimationFrame(tick);
@@ -1293,7 +1352,7 @@ window.PodPilotPage.register("app.js", (page) => {
           const payload = await response.json().catch(() => ({}));
           throw new Error(payload.detail || "PodPilot could not run this suggested check.");
         }
-        window.location.assign(response.url);
+        softNavigate(response.url);
       } catch (error) {
         optimistic?.nodes.forEach((node) => node.remove());
         if (toast) { toast.textContent = error.message; toast.hidden = false; }
@@ -1678,7 +1737,7 @@ window.PodPilotPage.register("app.js", (page) => {
     const finish = (payload) => {
       const thread = pendingRun.closest(".ask-thread");
       const destination = new URL(payload.location || window.location.pathname, window.location.href);
-      if (isStreamingEnabled() && payload.status === "succeeded") {
+      if (payload.status === "succeeded") {
         try {
           window.sessionStorage.setItem(streamAnimateKey, JSON.stringify({path: destination.pathname, at: Date.now()}));
         } catch (_error) { /* optional */ }
@@ -1688,7 +1747,7 @@ window.PodPilotPage.register("app.js", (page) => {
           window.sessionStorage.setItem(chatScrollRestoreKey, JSON.stringify({top: thread.scrollTop, at: Date.now()}));
         } catch (_error) { /* Scroll restoration is optional. */ }
       }
-      window.location.assign(destination.href);
+      softNavigate(destination.href);
     };
     let source = null;
     let poll = null;
@@ -1720,7 +1779,7 @@ window.PodPilotPage.register("app.js", (page) => {
         source?.close();
         if (poll) window.clearInterval(poll);
         window.clearTimeout(progressWatchdog);
-        window.location.assign(payload.location || window.location.pathname);
+        softNavigate(payload.location || window.location.pathname);
       } catch (error) {
         if (toast) { toast.textContent = error.message; toast.hidden = false; }
         cancelRun.disabled = false;
@@ -1830,7 +1889,7 @@ window.PodPilotPage.register("app.js", (page) => {
           const payload = await response.json().catch(() => ({}));
           throw new Error(payload.detail || "PodPilot could not investigate this question.");
         }
-        window.location.assign(response.url);
+        softNavigate(response.url);
       } catch (error) {
         showToast(error.message);
         optimistic?.nodes.forEach((node) => node.remove());

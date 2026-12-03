@@ -525,12 +525,12 @@
             {% if not conversation and is_delegated_mode %}
             <label class="composer-inline-select" for="execution-mode" aria-label="Execution mode">
               <select id="execution-mode" name="execution_mode">
-                <option value="read_only" selected>Investigate</option>
+                <option value="read_only" selected>Read-only</option>
                 {% if can_use_action_mode %}<option value="action">Action</option>{% endif %}
               </select>
             </label>
             {% elif conversation and is_delegated_mode %}
-            <span class="composer-mode-pill {{ 'execution-mode-read-write' if conversation.execution_mode == 'action' else 'execution-mode-read-only' }}">{{ 'Action' if conversation.execution_mode == 'action' else 'Investigate' }}</span>
+            <span class="composer-mode-pill {{ 'execution-mode-read-write' if conversation.execution_mode == 'action' else 'execution-mode-read-only' }}">{{ 'Action' if conversation.execution_mode == 'action' else 'Read-only' }}</span>
             {% endif %}
             <details class="composer-model-picker" data-model-picker data-default-model="{{ active_chat_model }}">
               <summary aria-label="Model and reasoning options" title="Choose model and reasoning effort">
@@ -565,11 +565,6 @@
             <details class="composer-options">
               <summary aria-label="Response options" title="Response options"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg></summary>
               <div class="composer-options-menu"><strong>Response options</strong>
-            <label class="raw-response-switch">
-              <input type="checkbox" role="switch" data-stream-response-toggle checked>
-              <span aria-hidden="true"></span>
-              <strong>Stream responses</strong>
-            </label>
             <label class="raw-response-switch">
               <input type="checkbox" role="switch" name="include_raw_response" {% if active_run and active_run.include_raw_response %}checked{% endif %} {% if active_run %}disabled{% endif %}>
               <span aria-hidden="true"></span>
