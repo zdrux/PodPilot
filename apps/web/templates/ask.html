@@ -532,7 +532,7 @@
             {% elif conversation and is_delegated_mode %}
             <span class="composer-mode-pill {{ 'execution-mode-read-write' if conversation.execution_mode == 'action' else 'execution-mode-read-only' }}">{{ 'Action' if conversation.execution_mode == 'action' else 'Investigate' }}</span>
             {% endif %}
-            <details class="composer-model-picker" data-model-picker data-available-models-url="/api/v1/model-profiles/available-models" data-default-model="{{ active_chat_model }}">
+            <details class="composer-model-picker" data-model-picker data-default-model="{{ active_chat_model }}">
               <summary aria-label="Model and reasoning options" title="Choose model and reasoning effort">
                 <span data-model-picker-label>{{ active_chat_model or 'Model' }}{% if selected_reasoning_effort %} · {{ selected_reasoning_effort | capitalize }}{% endif %}</span>
                 <svg class="composer-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
@@ -541,7 +541,15 @@
                 <strong>Model &amp; reasoning</strong>
                 <label class="reasoning-effort-picker" for="chat-model-select">Model
                   <select id="chat-model-select" name="model_id" {% if active_run %}disabled{% endif %}>
-                    {% if active_chat_model %}<option value="{{ active_chat_model }}" selected>{{ active_chat_model }}</option>{% else %}<option value="">Default model</option>{% endif %}
+                    {% if available_model_profiles %}
+                      {% for item in available_model_profiles %}
+                      <option value="{{ item.id }}" data-chat-model="{{ item.chat_model }}" {% if item.is_active %}selected{% endif %}>{{ item.label }}</option>
+                      {% endfor %}
+                    {% elif active_chat_model %}
+                      <option value="{{ active_chat_model }}" data-chat-model="{{ active_chat_model }}" selected>{{ active_chat_model }}</option>
+                    {% else %}
+                      <option value="">Default model</option>
+                    {% endif %}
                   </select>
                 </label>
                 <label class="reasoning-effort-picker" for="reasoning-effort">Reasoning

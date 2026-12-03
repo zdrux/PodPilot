@@ -18,6 +18,7 @@ class DelegatedIdentity:
     username: str
     uid: str
     token: str
+    groups: tuple[str, ...] = ()
 
 
 def tls_context(custom_ca_pem: str | None = None) -> ssl.SSLContext:
@@ -94,7 +95,13 @@ class OpenShiftDelegatedLoginClient:
         advertised_endpoint = self._validated_authorization_endpoint(advertised)
         return self.authorization_endpoint_override or advertised_endpoint
 
-    def login(self, username: str, password: str) -> DelegatedIdentity:
+    def login(
+        self,
+        username: str,
+        password: str,
+        *,
+        include_groups: bool = False,
+    ) -> DelegatedIdentity:
         username = username.strip()
         if not username or not password:
             raise DelegatedLoginError("A username and password are required.")
@@ -123,6 +130,29 @@ class OpenShiftDelegatedLoginClient:
                 )
                 identity.raise_for_status()
                 payload = identity.json()
+                review_groups: list[str] = []
+                if include_groups:
+                    try:
+                        review = client.post(
+                            f"{self.api_url}/apis/authentication.k8s.io/v1/selfsubjectreviews",
+                            headers={
+                                "Authorization": f"Bearer {token}",
+                                "Accept": "application/json",
+                                "Content-Type": "application/json",
+                            },
+                            json={
+                                "apiVersion": "authentication.k8s.io/v1",
+                                "kind": "SelfSubjectReview",
+                            },
+                        )
+                        if review.status_code in {200, 201}:
+                            raw_review_groups = (
+                                review.json().get("status", {}).get("userInfo", {}).get("groups") or []
+                            )
+                            if isinstance(raw_review_groups, list):
+                                review_groups = [str(item).strip() for item in raw_review_groups if str(item).strip()]
+                    except (httpx.HTTPError, ValueError, TypeError):
+                        review_groups = []
         except DelegatedLoginError:
             raise
         except (httpx.HTTPError, ValueError, TypeError) as exc:
@@ -133,7 +163,17 @@ class OpenShiftDelegatedLoginClient:
         remote_uid = str(payload.get("metadata", {}).get("uid") or "").strip()
         if not remote_username:
             raise DelegatedLoginError("The remote API did not return a usable user identity.")
-        return DelegatedIdentity(username=remote_username, uid=remote_uid, token=token)
+        user_groups = payload.get("groups") or []
+        merged_groups = tuple(dict.fromkeys([
+            *review_groups,
+            *(str(item).strip() for item in user_groups if isinstance(item, str) and item.strip()),
+        ]))
+        return DelegatedIdentity(
+            username=remote_username,
+            uid=remote_uid,
+            token=token,
+            groups=merged_groups,
+        )
 
     def revoke(self, token: str) -> bool:
         digest = hashlib.sha256(token.encode("utf-8")).digest()

@@ -736,6 +736,54 @@ def _profile_is_usable(profile: ModelProfile | None) -> bool:
     )
 
 
+def _usable_model_profiles(db_session: Session) -> list[ModelProfile]:
+    """Return configured usable model endpoints with the active profile first."""
+    profiles = db_session.scalars(
+        select(ModelProfile).order_by(ModelProfile.is_active.desc(), ModelProfile.id.asc())
+    ).all()
+    return [item for item in profiles if _profile_is_usable(item)]
+
+
+def _model_profile_picker_item(profile: ModelProfile) -> dict[str, object]:
+    """Serialize one manually configured model endpoint for the Ask model picker."""
+    label = (
+        f"{profile.provider_label} · {profile.chat_model}"
+        if profile.provider_label and profile.provider_label != profile.chat_model
+        else profile.chat_model
+    )
+    return {
+        "id": f"profile:{profile.id}",
+        "profile_id": profile.id,
+        "provider_label": profile.provider_label,
+        "chat_model": profile.chat_model,
+        "label": label,
+        "is_active": bool(profile.is_active),
+        "status": profile.status,
+    }
+
+
+def _resolve_adhoc_model_profile(
+    db_session: Session,
+    model_override: str | None,
+) -> tuple[ModelProfile | None, str | None]:
+    """Resolve the manually configured ModelProfile for an Ask turn."""
+    active = _active_profile(db_session)
+    cleaned = (model_override or "").strip()[:253]
+    if cleaned and not any(ch.isspace() for ch in cleaned):
+        if cleaned.startswith("profile:"):
+            raw_id = cleaned.split(":", 1)[1]
+            if raw_id.isdigit():
+                chosen = db_session.get(ModelProfile, int(raw_id))
+                if _profile_is_usable(chosen):
+                    return chosen, None
+        else:
+            for item in _usable_model_profiles(db_session):
+                if item.chat_model == cleaned:
+                    return item, None
+            return active, cleaned
+    return active, None
+
+
 def _incident_handoff_view(conversation: AdHocConversation) -> dict[str, object] | None:
     """Return a bounded operator-facing view of durable incident handoff metadata."""
 
@@ -11138,7 +11186,7 @@ def create_app(
                 "verifying a change, rollout or transient failure. Collector completion is not investigation completion. "
                 "Finish through finish_investigation, preserving counts, states, evidence references and limitations. "
                 "Use clear prose or Markdown tables as appropriate for the answer. "
-                "A listing request needs a concise summary, not a speculative repair plan. Missing optional Services "
+                "For listing requests, return the requested items directly rather than summarizing them away, and omit speculative repair plans. Missing optional Services "
                 "or probes alone do not establish failure. When proposing repairs, identify exact targets and desired-state "
                 "owners, evidence, before/after changes, prerequisites, risks, rollback and recovery checks. "
                 "Never invent replacement configuration or treat reversing a change as proven recovery. "
@@ -12340,7 +12388,9 @@ def create_app(
                 # its accumulated summary are intentionally excluded from provider context.
                 history = []
                 context_summary = ""
-            profile = _active_profile(db_session)
+            profile, explicit_chat_model = _resolve_adhoc_model_profile(
+                db_session, model_override
+            )
             profile_status = str(profile.status) if profile is not None else None
             profile_snapshot = (
                 _profile_config(profile)
@@ -12348,11 +12398,7 @@ def create_app(
                 else None
             )
             if profile_snapshot is not None:
-                selected_chat_model = (
-                    model_override.strip()[:253]
-                    if model_override and model_override.strip() and not any(ch.isspace() for ch in model_override.strip())
-                    else profile_snapshot.chat_model
-                )
+                selected_chat_model = explicit_chat_model or profile_snapshot.chat_model
                 profile_snapshot = replace(
                     profile_snapshot,
                     chat_model=selected_chat_model,
@@ -13654,9 +13700,13 @@ def create_app(
         if system_cluster is None:
             raise HTTPException(status_code=503, detail="PodPilot system cluster is unavailable.")
         try:
-            identity = await run_in_threadpool(
-                delegated_login_client(system_cluster).login, username, password
-            )
+            login_client = delegated_login_client(system_cluster)
+            def _run_admin_login():
+                try:
+                    return login_client.login(username, password, include_groups=True)
+                except TypeError:
+                    return login_client.login(username, password)
+            identity = await run_in_threadpool(_run_admin_login)
         except DelegatedLoginError as exc:
             with Session(request.app.state.engine) as db_session:
                 db_session.add(AuditEvent(
@@ -13677,18 +13727,36 @@ def create_app(
             )
         except Exception:
             pass
-        capability_resolver = getattr(resolver, "can_manage", None)
-        try:
-            can_manage = (
-                bool(await run_in_threadpool(capability_resolver, identity.username))
-                if callable(capability_resolver)
-                else False
-            )
-        except Exception as exc:
-            raise HTTPException(
-                status_code=503,
-                detail="OpenShift capability resolution is temporarily unavailable.",
-            ) from exc
+        identity_groups = tuple(
+            str(item).strip()
+            for item in (getattr(identity, "groups", ()) or ())
+            if str(item).strip()
+        )
+        can_manage = bool(set(identity_groups) & set(app_settings.configuration_admin_groups))
+        if not can_manage:
+            capability_resolver = getattr(resolver, "can_manage", None)
+            try:
+                can_manage = (
+                    bool(await run_in_threadpool(capability_resolver, identity.username))
+                    if callable(capability_resolver)
+                    else False
+                )
+            except Exception as exc:
+                LOGGER.warning(
+                    "podpilot.admin_login.capability_resolution_failed actor=%s error_type=%s detail=%s",
+                    identity.username,
+                    type(exc).__name__,
+                    exc,
+                )
+                if identity_groups:
+                    # We already verified the user's authoritative OpenShift groups via
+                    # SelfSubjectReview/users/~ and none matched configuration_admin_groups.
+                    can_manage = False
+                else:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="OpenShift capability resolution is temporarily unavailable.",
+                    ) from exc
         if not can_manage:
             with Session(request.app.state.engine) as db_session:
                 db_session.add(AuditEvent(
@@ -13705,6 +13773,7 @@ def create_app(
         request.app.state.admin_sessions.put(
             session_id=session_id,
             username=identity.username,
+            groups=identity_groups,
         )
         request.app.state.delegated_vault.rebind_owner(
             session_id=session_id,
@@ -13841,6 +13910,10 @@ def create_app(
         with Session(request.app.state.engine) as db_session:
             recent = recent_conversations_for(db_session, user.username)
             profile = _active_profile(db_session)
+            available_model_profiles = [
+                _model_profile_picker_item(item)
+                for item in _usable_model_profiles(db_session)
+            ]
             reasoning_efforts = _profile_reasoning_efforts(profile)
             selected_reasoning_effort = _preferred_reasoning_effort(
                 db_session, user.username, profile
@@ -13887,6 +13960,7 @@ def create_app(
                 "reasoning_efforts": reasoning_efforts,
                 "selected_reasoning_effort": selected_reasoning_effort,
                 "active_chat_model": profile.chat_model if profile else "",
+                "available_model_profiles": available_model_profiles,
                 "active_run": None,
                 "clusters": [_cluster_summary(item) for item in available_clusters],
                 "selected_cluster_ids": selected_cluster_ids,
@@ -14003,6 +14077,10 @@ def create_app(
             }
             recent = recent_conversations_for(db_session, user.username)
             profile = _active_profile(db_session)
+            available_model_profiles = [
+                _model_profile_picker_item(item)
+                for item in _usable_model_profiles(db_session)
+            ]
             active_run_row = db_session.scalar(
                 select(AdHocRun).where(
                     AdHocRun.conversation_id == conversation_id,
@@ -14105,6 +14183,7 @@ def create_app(
                 "reasoning_efforts": reasoning_efforts,
                 "selected_reasoning_effort": selected_reasoning_effort,
                 "active_chat_model": profile.chat_model if profile else "",
+                "available_model_profiles": available_model_profiles,
                 "messages_truncated": conversation.summarized_message_count > 0,
                 "adhoc_run_timeout_seconds": app_settings.adhoc_run_timeout_seconds,
                 "active_run": ({
@@ -15504,60 +15583,7 @@ def create_app(
             ))
             db_session.commit()
             saved_profile_id = profile.id
-        getattr(request.app.state, "discovered_models_cache", {}).clear()
         return JSONResponse({"status": "saved", "token_configured": True, "profile_id": saved_profile_id})
-
-    @app.post("/api/v1/model-profiles/discover-models")
-    async def discover_provider_models(
-        request: Request,
-        user: AuthContext = Depends(current_user),
-    ) -> JSONResponse:
-        _verify_csrf(request)
-        if not _can_manage_configuration(user):
-            raise HTTPException(status_code=403, detail="Discovering provider models requires configuration-administrator access.")
-        form = await _urlencoded(request)
-        base_url = form.get("base_url", "").strip()[:2048]
-        tls_mode = form.get("tls_mode", "system").strip() or "system"
-        custom_ca_pem = form.get("custom_ca_pem", "").strip() or None
-        api_token = form.get("api_token", "").strip()
-        profile_id_raw = form.get("profile_id", "").strip()
-        if tls_mode not in {"system", "custom_ca", "insecure", "plaintext"}:
-            raise HTTPException(status_code=422, detail="Transport security mode is invalid.")
-        try:
-            validate_model_endpoint(base_url, tls_mode)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if not api_token and profile_id_raw:
-            try:
-                pid = int(profile_id_raw)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail="Model profile ID is invalid.") from exc
-            with Session(request.app.state.engine) as db_session:
-                existing = db_session.get(ModelProfile, pid)
-                if existing is not None:
-                    try:
-                        api_token = await run_in_threadpool(credentials.get, existing.credential_key) or ""
-                    except CredentialStoreError as exc:
-                        raise HTTPException(status_code=503, detail="Could not read saved model API token.") from exc
-        if not api_token:
-            raise HTTPException(status_code=422, detail="Enter an API token or save the model profile before fetching models.")
-        probe_config = ModelProfileConfig(
-            provider_label="discovery",
-            base_url=base_url,
-            chat_model="discovery",
-            embedding_model=None,
-            timeout_seconds=15.0,
-            max_output_tokens=1024,
-            tls_mode=tls_mode,
-            custom_ca_pem=custom_ca_pem,
-            max_retries=0,
-        )
-        list_fn = getattr(provider, "list_models", None) or OpenAIProviderRouter().list_models
-        try:
-            models = await run_in_threadpool(list_fn, probe_config, api_token)
-        except ModelProviderError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-        return JSONResponse({"models": models, "count": len(models)})
 
     @app.get("/api/v1/model-profiles/available-models")
     async def available_models_for_chat(
@@ -15567,37 +15593,16 @@ def create_app(
         if not _can_ask(user):
             raise HTTPException(status_code=403, detail="Ask PodPilot requires an authorized role.")
         with Session(request.app.state.engine) as db_session:
-            profile = _active_profile(db_session)
-            if profile is None or not _profile_is_usable(profile):
-                return JSONResponse({"default_model": None, "models": []})
-            config_snapshot = _profile_config(profile)
-            profile_id = profile.id
-            credential_key = profile.credential_key
-            default_model = profile.chat_model
-        cache = getattr(request.app.state, "discovered_models_cache", None)
-        if cache is None:
-            cache = {}
-            request.app.state.discovered_models_cache = cache
-        cache_key = (profile_id, config_snapshot.base_url)
-        now_ts = asyncio.get_running_loop().time()
-        cached = cache.get(cache_key)
-        if cached and now_ts - cached[0] < 60.0:
-            models = list(cached[1])
-        else:
-            models = [default_model]
-            try:
-                api_key = await run_in_threadpool(credentials.get, credential_key)
-                if api_key:
-                    list_fn = getattr(provider, "list_models", None) or OpenAIProviderRouter().list_models
-                    discovered = await run_in_threadpool(list_fn, config_snapshot, api_key)
-                    if discovered:
-                        models = discovered
-            except (CredentialStoreError, ModelProviderError):
-                models = [default_model]
-            if default_model and default_model not in models:
-                models = [default_model, *models]
-            cache[cache_key] = (now_ts, list(models))
-        return JSONResponse({"default_model": default_model, "models": models})
+            usable = _usable_model_profiles(db_session)
+            active = next((item for item in usable if item.is_active), usable[0] if usable else None)
+            models = [_model_profile_picker_item(item) for item in usable]
+            default_model = f"profile:{active.id}" if active is not None else None
+            default_chat_model = active.chat_model if active is not None else None
+        return JSONResponse({
+            "default_model": default_model,
+            "default_chat_model": default_chat_model,
+            "models": models,
+        })
 
     @app.post("/api/v1/model-profiles/{profile_id}/probe")
     @app.post("/api/v1/model-profile/probe")
@@ -15993,7 +15998,11 @@ def create_app(
         return templates.TemplateResponse(
             request=request,
             name="error.html",
-            context={"status_code": exc.status_code, "detail": exc.detail},
+            context={
+                "status_code": exc.status_code,
+                "detail": exc.detail,
+                "is_delegated_mode": app_settings.auth_mode == "delegated",
+            },
             status_code=exc.status_code,
         )
 

@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import re
 import secrets
 from dataclasses import dataclass
@@ -10,6 +11,8 @@ from starlette.concurrency import run_in_threadpool
 
 from podpilot_api.delegated_sessions import AdminSessionStore
 from podpilot_api.settings import Settings
+
+LOGGER = logging.getLogger(__name__)
 
 # OpenShift virtual users and service-account identities commonly contain colons
 # (for example, kube:admin and system:serviceaccount:namespace:name). Keep the
@@ -78,20 +81,49 @@ def auth_dependency(
                 else None
             )
             if admin_session is not None:
-                try:
-                    capability_resolver = getattr(resolver, "can_manage", None)
-                    can_manage = (
-                        bool(await run_in_threadpool(capability_resolver, admin_session.username))
-                        if callable(capability_resolver)
-                        else False
-                    )
-                    resolved_role = await run_in_threadpool(resolver.resolve, admin_session.username)
-                except Exception as exc:
-                    raise HTTPException(
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="OpenShift role resolution is temporarily unavailable.",
-                    ) from exc
+                session_groups = set(admin_session.groups)
+                can_manage = bool(session_groups & set(settings.configuration_admin_groups))
+                if not can_manage:
+                    try:
+                        capability_resolver = getattr(resolver, "can_manage", None)
+                        can_manage = (
+                            bool(await run_in_threadpool(capability_resolver, admin_session.username))
+                            if callable(capability_resolver)
+                            else False
+                        )
+                    except Exception as exc:
+                        LOGGER.warning(
+                            "podpilot.auth.admin_capability_resolution_failed actor=%s error_type=%s detail=%s",
+                            admin_session.username,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="OpenShift role resolution is temporarily unavailable.",
+                        ) from exc
                 if can_manage:
+                    resolved_role: Role | None = None
+                    if session_groups:
+                        if session_groups & set(settings.role_breakglass_groups):
+                            resolved_role = Role.BREAKGLASS
+                        elif session_groups & (
+                            set(settings.role_read_write_groups)
+                            | set(settings.configuration_admin_groups)
+                        ):
+                            resolved_role = Role.READ_WRITE
+                        elif session_groups & set(settings.role_investigator_groups):
+                            resolved_role = Role.INVESTIGATOR
+                    if resolved_role is None:
+                        try:
+                            resolved_role = await run_in_threadpool(resolver.resolve, admin_session.username)
+                        except Exception as exc:
+                            LOGGER.warning(
+                                "podpilot.auth.admin_role_resolution_fallback actor=%s error_type=%s detail=%s",
+                                admin_session.username,
+                                type(exc).__name__,
+                                exc,
+                            )
                     effective_role = (
                         resolved_role
                         if resolved_role is not None and resolved_role >= Role.INVESTIGATOR

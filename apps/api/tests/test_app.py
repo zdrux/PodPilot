@@ -15288,7 +15288,6 @@ def test_cluster_memory_targets_global_explicit_and_tag_matched_clusters(tmp_pat
 def test_model_discovery_endpoints_and_unified_ask_composer(tmp_path: Path) -> None:
     credentials = MemoryCredentialStore("test-api-token")
     provider = FakeModelProvider()
-    provider.list_models = lambda profile, api_key: ["openai/gpt-oss-120b", "meta/llama-3.3-70b", "qwen/qwen3-32b"]
     app, settings = make_app(
         tmp_path,
         assignments={"ada": Role.READ_WRITE, "grace": Role.INVESTIGATOR, "vic": Role.VIEWER},
@@ -15304,56 +15303,58 @@ def test_model_discovery_endpoints_and_unified_ask_composer(tmp_path: Path) -> N
             max_output_tokens=1200, status="ready", capabilities_json="{}", updated_by="ada",
             is_active=True,
         ))
+        db_session.add(ModelProfile(
+            id=2, provider_label="Gemma 4", base_url="https://gemma.example.test/v1",
+            chat_model="redhatai/gemma-4-31b-it", embedding_model=None, timeout_seconds=30,
+            max_output_tokens=1200, status="ready", capabilities_json="{}", updated_by="ada",
+            is_active=False,
+        ))
         db_session.commit()
     engine.dispose()
 
     with TestClient(app) as client:
-        # Admin can discover models from /settings/model
+        # Model settings allows adding manual endpoints without Fetch models / auto-detect
         model_page = client.get("/settings/model?edit=1", headers={"x-forwarded-user": "ada"})
         assert model_page.status_code == 200
-        assert 'id="fetch-provider-models"' in model_page.text
-        csrf = re.search(r'name="podpilot-csrf" content="([^"]+)"', model_page.text).group(1)
+        assert 'id="fetch-provider-models"' not in model_page.text
+        assert 'href="/settings/model?new=1"' in model_page.text
 
+        # Auto-discover endpoint is removed
         discovered = client.post(
             "/api/v1/model-profiles/discover-models",
-            headers={"x-forwarded-user": "ada", "x-podpilot-csrf": csrf},
+            headers={"x-forwarded-user": "ada"},
             data={"base_url": "https://models.example.test/v1", "profile_id": "1"},
         )
-        assert discovered.status_code == 200
-        assert discovered.json()["models"] == [
-            "openai/gpt-oss-120b", "meta/llama-3.3-70b", "qwen/qwen3-32b"
-        ]
+        assert discovered.status_code in {404, 405}
 
-        # Non-admin cannot call discover-models
-        forbidden = client.post(
-            "/api/v1/model-profiles/discover-models",
-            headers={"x-forwarded-user": "grace", "x-podpilot-csrf": csrf},
-            data={"base_url": "https://models.example.test/v1", "profile_id": "1"},
-        )
-        assert forbidden.status_code == 403
-
-        # Investigator can fetch available models for the chat composer dropdown
+        # Investigator can list manually configured usable model endpoints
         available = client.get(
             "/api/v1/model-profiles/available-models",
             headers={"x-forwarded-user": "grace"},
         )
         assert available.status_code == 200
-        assert available.json()["default_model"] == "openai/gpt-oss-120b"
-        assert available.json()["models"] == [
-            "openai/gpt-oss-120b", "meta/llama-3.3-70b", "qwen/qwen3-32b"
+        payload = available.json()
+        assert payload["default_model"] == "profile:1"
+        assert payload["default_chat_model"] == "openai/gpt-oss-120b"
+        assert [item["chat_model"] for item in payload["models"]] == [
+            "openai/gpt-oss-120b",
+            "redhatai/gemma-4-31b-it",
         ]
         assert client.get(
             "/api/v1/model-profiles/available-models",
             headers={"x-forwarded-user": "vic"},
         ).status_code == 403
 
-        # Unified Ask composer omits old eyebrow/labels and renders inline model picker
+        # Unified Ask composer renders manually configured endpoints directly in the model picker
         ask_page = client.get("/ask?new=1", headers={"x-forwarded-user": "grace"})
         assert ask_page.status_code == 200
         assert "Question or symptom" not in ask_page.text
         assert "Send requests to" not in ask_page.text
         assert 'id="chat-model-select"' in ask_page.text
+        assert 'value="profile:1"' in ask_page.text
+        assert 'value="profile:2"' in ask_page.text
         assert "openai/gpt-oss-120b" in ask_page.text
+        assert "redhatai/gemma-4-31b-it" in ask_page.text
 
 
 def test_ready_model_enriches_investigation_and_outage_falls_back(tmp_path: Path) -> None:

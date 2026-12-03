@@ -228,7 +228,6 @@ window.PodPilotPage.register("app.js", (page) => {
 
   const settingsForm = document.querySelector("#model-settings-form");
   const probeButton = document.querySelector("#probe-model");
-  const fetchModelsButton = document.querySelector("#fetch-provider-models");
   const sendSettingsRequest = async (url, body) => {
     let response;
     try {
@@ -283,80 +282,6 @@ window.PodPilotPage.register("app.js", (page) => {
       } catch (error) {
         if (toast) { toast.textContent = error.message; toast.hidden = false; }
         if (submit) { submit.disabled = false; submit.textContent = "Save profile"; }
-      }
-    });
-  }
-  if (fetchModelsButton && settingsForm) {
-    const modelInput = settingsForm.querySelector('input[name="chat_model"]');
-    const modelList = settingsForm.querySelector("#discovered-model-options");
-    const modelSelect = settingsForm.querySelector("[data-discovered-models-select]");
-    const statusEl = settingsForm.querySelector("[data-discover-models-status]");
-    modelSelect?.addEventListener("change", () => {
-      if (modelInput && modelSelect.value) {
-        modelInput.value = modelSelect.value;
-      }
-    });
-    fetchModelsButton.addEventListener("click", async () => {
-      const baseUrl = settingsForm.querySelector('input[name="base_url"]')?.value.trim() || "";
-      if (!baseUrl) {
-        if (statusEl) statusEl.textContent = "Enter an API base URL first.";
-        return;
-      }
-      fetchModelsButton.disabled = true;
-      fetchModelsButton.textContent = "Fetching…";
-      if (statusEl) statusEl.textContent = "Querying provider /models endpoint…";
-      try {
-        const body = new URLSearchParams({
-          base_url: baseUrl,
-          tls_mode: settingsForm.querySelector('select[name="tls_mode"]')?.value || "system",
-          custom_ca_pem: settingsForm.querySelector('textarea[name="custom_ca_pem"]')?.value || "",
-          api_token: settingsForm.querySelector('input[name="api_token"]')?.value || "",
-          profile_id: settingsForm.querySelector('input[name="profile_id"]')?.value || "",
-        });
-        const payload = await sendSettingsRequest(fetchModelsButton.dataset.discoverUrl, body);
-        const models = Array.isArray(payload.models) ? payload.models : [];
-        if (modelList) {
-          modelList.innerHTML = "";
-          models.forEach((id) => {
-            const option = document.createElement("option");
-            option.value = id;
-            modelList.appendChild(option);
-          });
-        }
-        if (modelSelect) {
-          modelSelect.innerHTML = "";
-          if (models.length) {
-            const placeholder = document.createElement("option");
-            placeholder.value = "";
-            placeholder.textContent = `Select from ${models.length} discovered model${models.length === 1 ? "" : "s"}…`;
-            modelSelect.appendChild(placeholder);
-            models.forEach((id) => {
-              const option = document.createElement("option");
-              option.value = id;
-              option.textContent = id;
-              if (modelInput && modelInput.value === id) option.selected = true;
-              modelSelect.appendChild(option);
-            });
-            modelSelect.hidden = false;
-            if (modelInput && !modelInput.value.trim()) {
-              modelInput.value = models[0];
-              modelSelect.value = models[0];
-            }
-          } else {
-            modelSelect.hidden = true;
-          }
-        }
-        if (statusEl) {
-          statusEl.textContent = models.length
-            ? `Found ${models.length} model${models.length === 1 ? "" : "s"} from provider.`
-            : "Provider returned no models; type a Model ID manually.";
-        }
-      } catch (error) {
-        if (statusEl) statusEl.textContent = error.message;
-        if (toast) { toast.textContent = error.message; toast.hidden = false; }
-      } finally {
-        fetchModelsButton.disabled = false;
-        fetchModelsButton.textContent = "Fetch models";
       }
     });
   }
@@ -904,9 +829,21 @@ window.PodPilotPage.register("app.js", (page) => {
     const reasoningSelect = modelPicker.querySelector("#reasoning-effort");
     const pickerLabel = modelPicker.querySelector("[data-model-picker-label]");
     const modelPrefKey = "podpilot-selected-chat-model";
+    if (modelSelect) {
+      try {
+        const saved = window.sessionStorage.getItem(modelPrefKey);
+        if (saved && Array.from(modelSelect.options).some((opt) => opt.value === saved)) {
+          modelSelect.value = saved;
+        }
+      } catch (_e) { /* optional */ }
+    }
     const syncModelPickerLabel = () => {
       if (!pickerLabel) return;
-      const fullModelName = modelSelect?.value || modelPicker.dataset.defaultModel || "Model";
+      const selectedOption = modelSelect?.selectedOptions?.[0];
+      const fullModelName = selectedOption?.dataset?.chatModel
+        || selectedOption?.textContent?.trim()
+        || modelPicker.dataset.defaultModel
+        || "Model";
       const shortModelName = fullModelName.includes("/") ? fullModelName.split("/").pop() : fullModelName;
       const reasoningVal = reasoningSelect?.value || "";
       const reasoningText = reasoningVal && reasoningVal !== "provider_default"
@@ -921,30 +858,6 @@ window.PodPilotPage.register("app.js", (page) => {
     });
     reasoningSelect?.addEventListener("change", syncModelPickerLabel);
     syncModelPickerLabel();
-    const availableUrl = modelPicker.dataset.availableModelsUrl;
-    if (availableUrl && modelSelect) {
-      page.fetch(availableUrl, {credentials: "same-origin"})
-        .then((res) => (res.ok ? res.json() : null))
-        .then((payload) => {
-          const models = Array.isArray(payload?.models) ? payload.models : [];
-          if (!models.length) return;
-          let preferred = modelSelect.value || payload.default_model || models[0];
-          try {
-            const saved = window.sessionStorage.getItem(modelPrefKey);
-            if (saved && models.includes(saved)) preferred = saved;
-          } catch (_e) { /* optional */ }
-          modelSelect.innerHTML = "";
-          models.forEach((id) => {
-            const option = document.createElement("option");
-            option.value = id;
-            option.textContent = id;
-            if (id === preferred) option.selected = true;
-            modelSelect.appendChild(option);
-          });
-          syncModelPickerLabel();
-        })
-        .catch(() => { /* Keep default model option on network failure. */ });
-    }
     document.addEventListener("click", (event) => {
       if (modelPicker.open && !modelPicker.contains(event.target)) {
         modelPicker.open = false;

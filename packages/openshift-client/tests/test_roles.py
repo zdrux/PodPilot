@@ -102,3 +102,56 @@ def test_resolver_uses_configured_precedence_and_skips_empty_roles() -> None:
     )
 
     assert resolver.resolve("sam") is Role.READ_WRITE
+
+
+def test_dynamic_group_reader_treats_missing_group_as_empty_and_keeps_errors() -> None:
+    import pytest
+    from kubernetes.client.exceptions import ApiException
+    from podpilot_openshift.roles import DynamicGroupReader
+
+    class FakeGroupResource:
+        def get(self, *, name: str):
+            if name == "missing-group":
+                raise ApiException(status=404, reason="Not Found")
+            if name == "forbidden-group":
+                raise ApiException(status=403, reason="Forbidden")
+            return type("Group", (), {"users": ["dructare-adm"]})()
+
+    class FakeDynamicClient:
+        class resources:
+            @staticmethod
+            def get(*, api_version: str, kind: str):
+                assert api_version == "user.openshift.io/v1"
+                assert kind == "Group"
+                return FakeGroupResource()
+
+    reader = DynamicGroupReader(FakeDynamicClient())  # type: ignore[arg-type]
+    assert reader.users("missing-group") == set()
+    assert reader.users("existing-group") == {"dructare-adm"}
+    with pytest.raises(ApiException):
+        reader.users("forbidden-group")
+
+
+def test_lazy_resolver_can_manage_does_not_query_unrelated_role_groups(monkeypatch) -> None:
+    from podpilot_openshift.roles import LazyOpenShiftGroupRoleResolver
+
+    queried: list[str] = []
+
+    class TrackingReader:
+        def users(self, group_name: str) -> set[str]:
+            queried.append(group_name)
+            return {"dructare-adm"} if group_name == "corp-admins" else set()
+
+    monkeypatch.setattr(
+        OpenShiftGroupRoleResolver,
+        "from_environment",
+        classmethod(
+            lambda cls, **kwargs: cls(TrackingReader(), **kwargs)
+        ),
+    )
+    lazy = LazyOpenShiftGroupRoleResolver(
+        role_groups=((Role.BREAKGLASS, ("podpilot-breakglass",)),),
+        management_groups=("corp-admins",),
+    )
+    assert lazy.can_manage("dructare-adm") is True
+    assert queried == ["corp-admins"]

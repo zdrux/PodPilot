@@ -140,6 +140,25 @@ def _enforce_model_window(profile: ModelProfileConfig, request: httpx.Request) -
             failure_type="input_limit")
 
 
+_REASONING_CHANNEL_PATTERN = re.compile(
+    r"<\|channel>thought\b.*?<channel\|>", re.DOTALL | re.IGNORECASE
+)
+_REASONING_THINK_PATTERN = re.compile(
+    r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE
+)
+
+
+def strip_reasoning_tokens(text: str | None) -> str | None:
+    """Remove model-emitted raw reasoning channel/think blocks from content."""
+    if text is None:
+        return None
+    cleaned = _REASONING_CHANNEL_PATTERN.sub("", text)
+    cleaned = _REASONING_THINK_PATTERN.sub("", cleaned)
+    if cleaned != text:
+        cleaned = cleaned.lstrip()
+    return cleaned
+
+
 def _responses_reasoning(profile: ModelProfileConfig) -> dict[str, object]:
     options: dict[str, object] = {}
     if profile.reasoning_effort:
@@ -2744,6 +2763,7 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                 detail, failure_type=failure_type, failure=failure,
             ) from exc
         message = response.choices[0].message
+        cleaned_content = strip_reasoning_tokens(str(message.content)) if message.content else None
         calls = tuple(
             AgentToolCall(
                 id=str(call.id),
@@ -2754,7 +2774,7 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
         )
         assistant_message: dict[str, object] = {
             "role": "assistant",
-            "content": message.content,
+            "content": cleaned_content,
         }
         if calls:
             assistant_message["tool_calls"] = [
@@ -2770,7 +2790,7 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
             ]
         return AgentStep(
             assistant_message=assistant_message,
-            content=str(message.content) if message.content else None,
+            content=cleaned_content or None,
             tool_calls=calls,
         )
 
@@ -2823,9 +2843,10 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                 detail, failure_type=failure_type, failure=failure,
             ) from exc
         message = response.choices[0].message
+        cleaned_content = strip_reasoning_tokens(str(message.content)) if message.content else None
         return AgentStep(
-            assistant_message={"role": "assistant", "content": message.content},
-            content=str(message.content) if message.content else None,
+            assistant_message={"role": "assistant", "content": cleaned_content},
+            content=cleaned_content or None,
             tool_calls=(),
         )
 
@@ -2859,7 +2880,7 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                     max_tokens=limit or profile.max_output_tokens,
                     **_chat_reasoning(profile),
                 )
-            content = response.choices[0].message.content
+            content = strip_reasoning_tokens(response.choices[0].message.content)
             retried_empty_content = False
             if not content:
                 empty_failure = {
@@ -2896,7 +2917,7 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                         max_tokens=limit or profile.max_output_tokens,
                         **_chat_reasoning(profile),
                     )
-                content = response.choices[0].message.content
+                content = strip_reasoning_tokens(response.choices[0].message.content)
                 if not content:
                     empty_failure = {
                         "failure_type": "empty_response", "schema": schema.__name__,
@@ -2961,7 +2982,7 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                         max_tokens=limit or profile.max_output_tokens,
                         **_chat_reasoning(profile),
                     )
-                corrected_content = correction.choices[0].message.content
+                corrected_content = strip_reasoning_tokens(correction.choices[0].message.content)
                 if not corrected_content:
                     empty_failure = {
                         "failure_type": "empty_response", "schema": schema.__name__,

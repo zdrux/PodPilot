@@ -3,7 +3,9 @@ from time import monotonic
 from typing import Any, Protocol
 
 from kubernetes import client, config
+from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import DynamicClient
+from kubernetes.dynamic.exceptions import NotFoundError
 
 from podpilot_api.auth import Role
 
@@ -28,7 +30,14 @@ class DynamicGroupReader:
         )
 
     def users(self, group_name: str) -> set[str]:
-        group = self._groups.get(name=group_name)
+        try:
+            group = self._groups.get(name=group_name)
+        except NotFoundError:
+            return set()
+        except ApiException as exc:
+            if getattr(exc, "status", None) == 404:
+                return set()
+            raise
         return set(getattr(group, "users", []) or [])
 
 
@@ -104,7 +113,7 @@ class LazyOpenShiftGroupRoleResolver:
     management_groups: tuple[str, ...] = ()
     _resolver: OpenShiftGroupRoleResolver | None = None
 
-    def resolve(self, username: str) -> Role | None:
+    def _ensure_resolver(self) -> OpenShiftGroupRoleResolver:
         if self._resolver is None:
             self._resolver = OpenShiftGroupRoleResolver.from_environment(
                 cache_seconds=self.cache_seconds,
@@ -112,10 +121,10 @@ class LazyOpenShiftGroupRoleResolver:
                 default_role=self.default_role,
                 management_groups=self.management_groups,
             )
-        return self._resolver.resolve(username)
+        return self._resolver
+
+    def resolve(self, username: str) -> Role | None:
+        return self._ensure_resolver().resolve(username)
 
     def can_manage(self, username: str) -> bool:
-        if self._resolver is None:
-            self.resolve(username)
-        assert self._resolver is not None
-        return self._resolver.can_manage(username)
+        return self._ensure_resolver().can_manage(username)

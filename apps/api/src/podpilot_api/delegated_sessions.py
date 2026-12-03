@@ -211,6 +211,7 @@ class AdminSession:
     username: str
     created_at: datetime
     expires_at: datetime
+    groups: tuple[str, ...] = ()
 
 
 class AdminSessionStore:
@@ -234,13 +235,20 @@ class AdminSessionStore:
             self._login_attempts[key] = attempts
             return True
 
-    def put(self, *, session_id: str, username: str) -> AdminSession:
+    def put(
+        self,
+        *,
+        session_id: str,
+        username: str,
+        groups: tuple[str, ...] = (),
+    ) -> AdminSession:
         now = datetime.now(timezone.utc)
         session = AdminSession(
             session_id=session_id,
             username=username,
             created_at=now,
             expires_at=now + timedelta(seconds=self.lifetime_seconds),
+            groups=tuple(groups),
         )
         with self._lock:
             self._sessions[session_id] = session

@@ -26,7 +26,7 @@ def _csrf(html: str) -> str:
     return match.group(1)
 
 
-def _delegated_app(tmp_path: Path, *, incidents_enabled: bool = True):
+def _delegated_app(tmp_path: Path, *, incidents_enabled: bool = True, role_resolver=None):
     ca_file = tmp_path / "ca.crt"
     ca_file.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
     settings = Settings(
@@ -44,7 +44,7 @@ def _delegated_app(tmp_path: Path, *, incidents_enabled: bool = True):
     engine = build_engine(settings)
     Base.metadata.create_all(engine)
     engine.dispose()
-    resolver = StaticRoleResolver({
+    resolver = role_resolver or StaticRoleResolver({
         "alice-admin": Role.READ_WRITE,
         "bob-user": Role.INVESTIGATOR,
     })
@@ -227,3 +227,104 @@ def test_delegated_mode_admin_login_reuses_group_resolver_and_revokes_temp_token
         assert full_logout.status_code == 303
         assert full_logout.headers["location"] == "/delegated/connect"
         assert "tok-dev-operator" in revoked_tokens
+
+
+def test_delegated_admin_survives_role_resolve_error_and_error_page_omits_oauth_sign_out(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class AdminOnlyResolver:
+        def can_manage(self, username: str) -> bool:
+            return username == "alice-admin"
+
+        def resolve(self, username: str):
+            raise RuntimeError("non-admin role groups unavailable")
+
+    class FakeLoginClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def login(self, username: str, password: str):
+            if password != "valid-pass":
+                raise DelegatedLoginError("Invalid username or password.")
+            return SimpleNamespace(username=username, uid=f"uid-{username}", token=f"tok-{username}")
+
+        def revoke(self, token: str) -> bool:
+            return True
+
+    monkeypatch.setattr("podpilot_api.main.OpenShiftDelegatedLoginClient", FakeLoginClient)
+    app = _delegated_app(
+        tmp_path,
+        role_resolver=AdminOnlyResolver(),
+    )
+    with TestClient(app, base_url="https://podpilot.example.com") as client:
+        # Delegated mode 403 error page links to /admin/login and /ask, not /oauth/sign_out.
+        denied = client.get("/settings/clusters")
+        assert denied.status_code == 403
+        assert "/oauth/sign_out" not in denied.text
+        assert 'href="/admin/login"' in denied.text
+        assert 'href="/ask"' in denied.text
+
+        # Admin login succeeds and /settings/clusters still loads even when resolve() raises.
+        login_page = client.get("/admin/login")
+        csrf = _csrf(login_page.text)
+        ok = client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "alice-admin", "password": "valid-pass"},
+        )
+        assert ok.status_code == 200
+        clusters_page = client.get("/settings/clusters")
+        assert clusters_page.status_code == 200
+
+
+def test_delegated_admin_uses_selfsubjectreview_groups_without_cluster_group_rbac(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class BrokenGroupResolver:
+        def can_manage(self, username: str) -> bool:
+            raise RuntimeError("pod SA lacks groups.user.openshift.io RBAC")
+
+        def resolve(self, username: str):
+            raise RuntimeError("pod SA lacks groups.user.openshift.io RBAC")
+
+    class FakeSelfSubjectReviewLoginClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def login(self, username: str, password: str):
+            groups = ("podpilot-configuration-admins", "system:authenticated") if username == "druciare-adm" else ("system:authenticated",)
+            return SimpleNamespace(
+                username=username,
+                uid=f"uid-{username}",
+                token=f"tok-{username}",
+                groups=groups,
+            )
+
+        def revoke(self, token: str) -> bool:
+            return True
+
+    monkeypatch.setattr("podpilot_api.main.OpenShiftDelegatedLoginClient", FakeSelfSubjectReviewLoginClient)
+    app = _delegated_app(
+        tmp_path,
+        role_resolver=BrokenGroupResolver(),
+    )
+    with TestClient(app, base_url="https://podpilot.example.com") as client:
+        login_page = client.get("/admin/login")
+        csrf = _csrf(login_page.text)
+
+        # Non-admin whose verified SelfSubjectReview groups do not match -> 403 (not 503).
+        denied = client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "regular-user", "password": "valid-pass"},
+        )
+        assert denied.status_code == 403
+
+        # Admin whose verified SelfSubjectReview groups match -> 200 and /settings/clusters loads.
+        ok = client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "druciare-adm", "password": "valid-pass"},
+        )
+        assert ok.status_code == 200
+        assert client.get("/settings/clusters").status_code == 200

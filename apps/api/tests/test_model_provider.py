@@ -1132,6 +1132,25 @@ def test_list_models_returns_sorted_unique_ids() -> None:
     ]
 
 
+def test_strip_reasoning_tokens_removes_gemma_channel_and_think_blocks() -> None:
+    from podpilot_api.model_provider import strip_reasoning_tokens
+
+    assert (
+        strip_reasoning_tokens("<|channel>thought\n<channel|>The cluster has 5 namespaces.")
+        == "The cluster has 5 namespaces."
+    )
+    assert (
+        strip_reasoning_tokens("<|channel>thought\nLet me check...\n<channel|>\n- default\n- ai-ops")
+        == "- default\n- ai-ops"
+    )
+    assert (
+        strip_reasoning_tokens("<think>internal reasoning</think>\nFinal answer.")
+        == "Final answer."
+    )
+    assert strip_reasoning_tokens("Plain answer.") == "Plain answer."
+    assert strip_reasoning_tokens(None) is None
+
+
 def test_chat_completions_schema_failure_names_contract_without_echoing_content() -> None:
     client = SimpleNamespace(
         chat=SimpleNamespace(completions=InvalidPlanCompletions())
