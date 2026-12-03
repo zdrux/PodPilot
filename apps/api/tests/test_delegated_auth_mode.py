@@ -328,3 +328,74 @@ def test_delegated_admin_uses_selfsubjectreview_groups_without_cluster_group_rba
         )
         assert ok.status_code == 200
         assert client.get("/settings/clusters").status_code == 200
+
+
+def test_delegated_cookie_consolidates_chats_across_admin_login_and_logout(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from podpilot_api.models import AdHocConversation
+
+    class FakeLoginClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def login(self, username: str, password: str, **_kwargs):
+            return SimpleNamespace(
+                username=username,
+                uid=f"uid-{username}",
+                token=f"tok-{username}",
+                groups=("podpilot-configuration-admins",),
+            )
+
+        def revoke(self, token: str) -> bool:
+            return True
+
+    monkeypatch.setattr("podpilot_api.main.OpenShiftDelegatedLoginClient", FakeLoginClient)
+    app = _delegated_app(tmp_path)
+    with TestClient(app, base_url="https://podpilot.example.com") as client:
+        login_page = client.get("/admin/login")
+        sid = client.cookies[DELEGATED_SESSION_COOKIE]
+        with Session(app.state.engine) as db:
+            db.add(AdHocConversation(
+                id="conv-before-admin",
+                title="Before admin login",
+                created_by=delegated_session_owner(sid),
+                delegated_session_id=sid,
+                cluster_ids_json="[]",
+            ))
+            db.add(AdHocConversation(
+                id="conv-as-admin",
+                title="While signed in as admin",
+                created_by="alice-admin",
+                delegated_session_id=sid,
+                cluster_ids_json="[]",
+            ))
+            db.add(AdHocConversation(
+                id="conv-other-browser",
+                title="Other browser chat",
+                created_by="session:otherbrowser1234",
+                delegated_session_id="other-session-cookie-value-000000000000",
+                cluster_ids_json="[]",
+            ))
+            db.commit()
+
+        # Before admin login: both chats sharing this browser cookie are visible, other browser's is not.
+        before = client.get("/ask/conv-as-admin")
+        assert before.status_code == 200
+        assert "Before admin login" in before.text
+        assert "While signed in as admin" in before.text
+        assert "Other browser chat" not in before.text
+        assert client.get("/ask/conv-other-browser").status_code == 404
+
+        # After admin login: still sees both consolidated chats in the same list.
+        csrf = _csrf(login_page.text)
+        assert client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "alice-admin", "password": "valid-pass"},
+        ).status_code == 200
+        after = client.get("/ask/conv-before-admin")
+        assert after.status_code == 200
+        assert "Before admin login" in after.text
+        assert "While signed in as admin" in after.text
+        assert "Other browser chat" not in after.text

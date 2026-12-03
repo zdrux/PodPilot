@@ -24,7 +24,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, aliased
 from starlette.concurrency import run_in_threadpool
 from starlette.background import BackgroundTask
@@ -10577,12 +10577,35 @@ def create_app(
             max_range_seconds=app_settings.adhoc_audit_max_range_seconds,
         ),
     )
+    def _conversation_owner_clause(username: str, session_id: str | None = None):
+        if app_settings.auth_mode == "delegated" and session_id:
+            return or_(
+                AdHocConversation.created_by == username,
+                AdHocConversation.delegated_session_id == session_id,
+            )
+        return AdHocConversation.created_by == username
+
+    def _can_access_conversation(
+        conversation: AdHocConversation | None,
+        username: str,
+        session_id: str | None = None,
+    ) -> bool:
+        if conversation is None:
+            return False
+        if conversation.created_by == username:
+            return True
+        return (
+            app_settings.auth_mode == "delegated"
+            and bool(session_id)
+            and conversation.delegated_session_id == session_id
+        )
+
     def recent_conversations_for(
-        db_session: Session, username: str
+        db_session: Session, username: str, session_id: str | None = None
     ) -> list[AdHocConversation]:
         conversations = list(db_session.scalars(
             select(AdHocConversation)
-            .where(AdHocConversation.created_by == username)
+            .where(_conversation_owner_clause(username, session_id))
             .order_by(AdHocConversation.updated_at.desc())
             .limit(20)
         ))
@@ -10631,7 +10654,9 @@ def create_app(
                     Cluster.is_enabled.is_(True), _visible_clusters(username)
                 ).order_by(Cluster.environment, Cluster.name)
             ))
-            recent_conversations = recent_conversations_for(db_session, username)
+            recent_conversations = recent_conversations_for(
+                db_session, username, session_id=session_id
+            )
             incident_rows = list(db_session.scalars(
                 select(FleetIncident)
                 .order_by(FleetIncident.updated_at.desc())
@@ -13011,7 +13036,7 @@ def create_app(
             ):
                 return None
             conversation = db_session.get(AdHocConversation, run.conversation_id)
-            if conversation is None or conversation.created_by != username:
+            if not _can_access_conversation(conversation, username, conversation.delegated_session_id if conversation else None):
                 return None
             events = list(json.loads(run.progress_json))
             events.append({
@@ -13377,7 +13402,7 @@ def create_app(
                 ).order_by(Cluster.environment, Cluster.name)
             ))
             cluster_names = {item.id: item.name for item in clusters}
-            recent = recent_conversations_for(db_session, user.username)
+            recent = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
         visible_cluster_ids = {item.id for item in clusters}
         retry_cluster_ids = [
             item
@@ -13908,7 +13933,7 @@ def create_app(
         delegated_cluster_ids = [item.cluster_id for item in delegated_connections]
         csrf_token, csrf_is_new = _csrf_token(request)
         with Session(request.app.state.engine) as db_session:
-            recent = recent_conversations_for(db_session, user.username)
+            recent = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
             profile = _active_profile(db_session)
             available_model_profiles = [
                 _model_profile_picker_item(item)
@@ -14018,7 +14043,7 @@ def create_app(
     ):
         with Session(request.app.state.engine) as db_session:
             conversation = db_session.get(AdHocConversation, conversation_id)
-            if conversation is None or conversation.created_by != user.username:
+            if not _can_access_conversation(conversation, user.username, _delegated_session_id(request)):
                 raise HTTPException(status_code=404, detail="Log evidence not found.")
             evidence = json.loads(conversation.evidence_json or "[]")
             observation = next((item for item in evidence if item.get("id") == evidence_id), None)
@@ -14038,7 +14063,7 @@ def create_app(
         csrf_token, csrf_is_new = _csrf_token(request)
         with Session(request.app.state.engine) as db_session:
             conversation = db_session.get(AdHocConversation, conversation_id)
-            if conversation is None or conversation.created_by != user.username:
+            if not _can_access_conversation(conversation, user.username, _delegated_session_id(request)):
                 raise HTTPException(status_code=404, detail="That PodPilot conversation does not exist.")
             delegated_session_active = False
             connected_ids: set[str] = set()
@@ -14075,7 +14100,7 @@ def create_app(
                 for item in evidence
                 if isinstance(item, dict) and item.get("id")
             }
-            recent = recent_conversations_for(db_session, user.username)
+            recent = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
             profile = _active_profile(db_session)
             available_model_profiles = [
                 _model_profile_picker_item(item)
@@ -14350,7 +14375,7 @@ def create_app(
         }
         with Session(request.app.state.engine) as db_session:
             conversation = db_session.get(AdHocConversation, conversation_id)
-            if conversation is None or conversation.created_by != user.username:
+            if not _can_access_conversation(conversation, user.username, _delegated_session_id(request)):
                 raise HTTPException(
                     status_code=404,
                     detail="That PodPilot conversation does not exist.",
@@ -14405,7 +14430,7 @@ def create_app(
         run_id: str | None = None
         with Session(request.app.state.engine) as db_session:
             conversation = db_session.get(AdHocConversation, conversation_id)
-            if conversation is None or conversation.created_by != user.username:
+            if not _can_access_conversation(conversation, user.username, _delegated_session_id(request)):
                 raise HTTPException(status_code=404, detail="That PodPilot conversation does not exist.")
             handoff = _incident_handoff_view(conversation)
             if handoff is None:
@@ -14505,8 +14530,7 @@ def create_app(
             conversation = db_session.get(AdHocConversation, conversation_id)
             message = db_session.get(AdHocMessage, message_id)
             if (
-                conversation is None
-                or conversation.created_by != user.username
+                not _can_access_conversation(conversation, user.username, _delegated_session_id(request))
                 or message is None
                 or message.conversation_id != conversation_id
                 or message.role != "assistant"
@@ -14748,7 +14772,7 @@ def create_app(
         cancelled_run_ids: list[str] = []
         with Session(request.app.state.engine) as db_session:
             conversation = db_session.get(AdHocConversation, conversation_id)
-            if conversation is None or conversation.created_by != user.username:
+            if not _can_access_conversation(conversation, user.username, _delegated_session_id(request)):
                 raise HTTPException(status_code=404, detail="That PodPilot conversation does not exist.")
             cancelled_run_ids = list(db_session.scalars(
                 select(AdHocRun.id).where(
@@ -14800,7 +14824,7 @@ def create_app(
                 select(Cluster).order_by(Cluster.environment, Cluster.name)
             ))
             incident_connections = list(db_session.scalars(select(IncidentConnection).where(IncidentConnection.kind == "cluster"))) if app_settings.incidents_enabled else []
-            recent_conversations = recent_conversations_for(db_session, user.username)
+            recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
         clusters_view = [_cluster_summary(item) for item in rows]
         enrolled_ids = {item.cluster_id for item in incident_connections if incident_enrolled(item)}
         for item in clusters_view:
@@ -15376,7 +15400,7 @@ def create_app(
                 }
             profile_view = view(profile) if profile else None
             profile_views = [view(row) for row in rows]
-            recent_conversations = recent_conversations_for(db_session, user.username)
+            recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
         credential_error = None
         try:
             token_configured = bool(credentials.get(profile.credential_key)) if profile else False
@@ -15803,7 +15827,7 @@ def create_app(
                 .order_by(KnowledgeDocument.title, KnowledgeDocument.created_at.desc())
             ))
             selected = next((item for item in documents if item.id == edit_id), None)
-            recent_conversations = recent_conversations_for(db_session, user.username)
+            recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
         response = templates.TemplateResponse(
             request=request,
             name="cluster_memory.html",
@@ -16058,7 +16082,7 @@ def create_app(
                 runtime_cluster.environment
                 if runtime_cluster is not None else app_settings.environment
             )
-            recent_conversations = recent_conversations_for(db_session, user.username)
+            recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
 
         response = templates.TemplateResponse(
             request=request,
@@ -16415,7 +16439,7 @@ def create_app(
                 }
                 for message in reversed(message_rows)
             ]
-            recent_conversations = recent_conversations_for(db_session, user.username)
+            recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
         response = templates.TemplateResponse(
             request=request,
             name="investigation.html",
