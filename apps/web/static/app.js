@@ -1212,7 +1212,52 @@ window.PodPilotPage.register("app.js", (page) => {
       if (submit) { submit.disabled = false; submit.textContent = "Add selected clusters"; }
     }
   });
-}
+  }
+  const adminLoginForm = document.querySelector("[data-admin-login-form]");
+  if (adminLoginForm?.dataset.loginUrl) {
+    adminLoginForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!csrf) return;
+      const submit = adminLoginForm.querySelector('button[type="submit"]');
+      if (submit) { submit.disabled = true; submit.textContent = "Verifying…"; }
+      try {
+        const response = await page.fetch(adminLoginForm.dataset.loginUrl, {
+          method: "POST",
+          headers: {"X-PodPilot-CSRF": csrf, "Content-Type": "application/x-www-form-urlencoded"},
+          credentials: "same-origin",
+          body: new URLSearchParams(new FormData(adminLoginForm)),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(payload.detail || "Admin sign-in failed.");
+        }
+        window.location.assign(payload.redirect_url || "/settings/clusters");
+      } catch (error) {
+        if (toast) { toast.textContent = error.message; toast.hidden = false; }
+        if (submit) { submit.disabled = false; submit.textContent = "Verify admin access"; }
+      }
+    });
+  }
+  const adminLogoutButton = document.querySelector("[data-admin-logout-url]");
+  if (adminLogoutButton?.dataset.adminLogoutUrl) {
+    adminLogoutButton.addEventListener("click", async () => {
+      if (!csrf) {
+        window.location.assign("/session/logout");
+        return;
+      }
+      try {
+        const response = await page.fetch(adminLogoutButton.dataset.adminLogoutUrl, {
+          method: "POST",
+          headers: {"X-PodPilot-CSRF": csrf},
+          credentials: "same-origin",
+        });
+        const payload = await response.json().catch(() => ({}));
+        window.location.assign(payload.redirect_url || "/ask?new=1");
+      } catch {
+        window.location.assign("/session/logout");
+      }
+    });
+  }
   document.querySelectorAll("[data-delegated-remove-url]").forEach((button) => {
     button.addEventListener("click", async () => {
       const clusterName = button.dataset.clusterName || "this cluster";

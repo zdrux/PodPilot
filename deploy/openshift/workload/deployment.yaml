@@ -22,7 +22,7 @@ spec:
     spec:
       serviceAccountName: podpilot-investigator
       # The runner must not inherit the Pod service-account credential. Only the
-      # API broker and OAuth proxy receive an explicit projected token mount.
+      # API broker receives an explicit projected token mount.
       automountServiceAccountToken: false
       securityContext:
         seccompProfile:
@@ -250,7 +250,7 @@ spec:
             - name: PODPILOT_DATABASE_URL
               value: sqlite:////var/lib/podpilot/podpilot.db
             - name: PODPILOT_AUTH_MODE
-              value: proxy
+              value: delegated
             - name: PODPILOT_MODEL_CREDENTIAL_STORE
               value: kubernetes
             - name: PODPILOT_POC_MODE
@@ -272,7 +272,7 @@ spec:
           imagePullPolicy: Always
           env: *podpilot-env
           ports:
-            - name: api-internal
+            - name: http
               containerPort: 8080
               protocol: TCP
           livenessProbe:
@@ -315,102 +315,10 @@ spec:
             - name: podpilot-service-account
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
               readOnly: true
-        - name: oauth-proxy
-          image: quay.io/openshift-release-dev/ocp-v4.0-art-dev@sha256:22fe71990d4e40d2a353116767ce543d0a2e40acd4f068043ae83bc1c2e04f0d
-          imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 077
-              cp /var/run/secrets/kubernetes.io/serviceaccount/token /var/run/podpilot-oauth/client-secret
-              /usr/bin/oauth-proxy "$@" &
-              proxy_pid=$!
-              shutdown() {
-                trap - TERM INT
-                kill -TERM "$proxy_pid" 2>/dev/null || true
-                wait "$proxy_pid" 2>/dev/null || true
-                exit 0
-              }
-              trap shutdown TERM INT
-              while kill -0 "$proxy_pid" 2>/dev/null; do
-                sleep 1
-                if [ "$(cat /var/run/podpilot-oauth/client-secret)" != "$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)" ]; then
-                  echo "Projected OAuth client token rotated; restarting oauth-proxy." >&2
-                  kill -TERM "$proxy_pid" 2>/dev/null || true
-                  wait "$proxy_pid" 2>/dev/null || true
-                  exit 0
-                fi
-              done
-              wait "$proxy_pid"
-            - oauth-proxy
-          args:
-            - --provider=openshift
-            - --openshift-service-account=podpilot-investigator
-            - --client-secret-file=/var/run/podpilot-oauth/client-secret
-            - --http-address=0.0.0.0:4180
-            - --https-address=
-            - --upstream=http://127.0.0.1:8080
-            - --upstream-timeout=300s
-            - --cookie-secret-file=/etc/oauth-cookie/session_secret
-            - --cookie-name=_podpilot_oauth
-            # OpenShift's oauth-proxy provider cannot renew its access token. A non-zero
-            # refresh interval only revalidates that original token and clears the signed
-            # cookie when clusters use a shorter (commonly one-hour) OAuth token TTL.
-            - --cookie-refresh=0
-            - --cookie-expire=8h
-            - --cookie-samesite=lax
-            - --skip-provider-button=true
-            - --pass-basic-auth=false
-            - --pass-user-headers=true
-            - --pass-access-token=false
-            - --pass-user-bearer-token=false
-            - --scope=user:info user:check-access
-            - --openshift-sar={"namespace":"ai-ops","resource":"services","resourceName":"podpilot","verb":"get"}
-            - --request-logging=true
-          ports:
-            - name: oauth
-              containerPort: 4180
-              protocol: TCP
-          livenessProbe:
-            httpGet:
-              path: /oauth/healthz
-              port: oauth
-            initialDelaySeconds: 5
-            periodSeconds: 15
-          readinessProbe:
-            httpGet:
-              path: /oauth/healthz
-              port: oauth
-            initialDelaySeconds: 3
-            periodSeconds: 10
-          resources:
-            requests:
-              cpu: 10m
-              memory: 32Mi
-            limits:
-              cpu: 200m
-              memory: 128Mi
-          securityContext: *restricted-context
-          volumeMounts:
-            - name: oauth-cookie
-              mountPath: /etc/oauth-cookie
-              readOnly: true
-            - name: tmp
-              mountPath: /tmp
-            - name: podpilot-service-account
-              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
-              readOnly: true
-            - name: oauth-runtime
-              mountPath: /var/run/podpilot-oauth
       volumes:
         - name: data
           persistentVolumeClaim:
             claimName: podpilot-data
-        - name: oauth-cookie
-          secret:
-            secretName: podpilot-oauth-cookie
-            defaultMode: 0400
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
@@ -436,7 +344,3 @@ spec:
                     - path: namespace
                       fieldRef:
                         fieldPath: metadata.namespace
-        - name: oauth-runtime
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi

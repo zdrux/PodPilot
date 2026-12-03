@@ -622,6 +622,8 @@ class IncidentService:
 
     def view(self, user):
         self.require_enabled()
+        if self.settings.auth_mode == "delegated" and not user.can_manage_configuration:
+            raise HTTPException(403, "Incidents require administrator access.")
         if user.role < Role.INVESTIGATOR:
             raise HTTPException(403, "Incidents require the SRE Investigator role or higher.")
 

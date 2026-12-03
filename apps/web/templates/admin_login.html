@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Admin sign in · PodPilot{% endblock %}
+{% block content %}
+<header class="topbar">
+  <div>
+    <p class="eyebrow">Local cluster administration</p>
+    <h1>Admin sign in</h1>
+    <p class="subtitle">Authenticate with your OpenShift account on {{ cluster_name }} to verify configured PodPilot administration group membership. Your password is used once and immediately discarded.</p>
+  </div>
+</header>
+<section class="delegated-connect-panel" aria-labelledby="admin-signin-title">
+  <div class="cluster-signin-stage">
+    <div class="cluster-signin-card">
+      <div class="cluster-signin-accent" aria-hidden="true"></div>
+      <div class="cluster-signin-heading">
+        <span class="cluster-signin-emblem" aria-hidden="true">
+          <svg viewBox="0 0 32 36">
+            <path d="M16 2.5 28 7v9.2c0 8.1-4.8 14.3-12 17.3-7.2-3-12-9.2-12-17.3V7l12-4.5Z"/>
+            <path d="M12 16v-2.2a4 4 0 0 1 8 0V16"/>
+            <rect x="10" y="16" width="12" height="9" rx="2"/>
+            <path d="M16 19.5v2.5"/>
+          </svg>
+        </span>
+        <div>
+          <p class="eyebrow">Group-verified access</p>
+          <h2 id="admin-signin-title">Sign in as PodPilot administrator</h2>
+          <p>Unlocks cluster registry, model settings, cluster memory, connectors, and incidents for members of the configured admin groups.</p>
+        </div>
+      </div>
+      <form class="settings-form cluster-signin-form" data-admin-login-form data-login-url="/api/v1/admin/login">
+        <label class="cluster-signin-field">
+          <span>OpenShift username</span>
+          <span class="cluster-input-frame">
+            <span class="cluster-input-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5.5 20c.5-4 2.7-6 6.5-6s6 2 6.5 6"/></svg></span>
+            <input name="username" autocomplete="username" required maxlength="253" placeholder="Your local cluster username">
+          </span>
+        </label>
+        <label class="cluster-signin-field">
+          <span>OpenShift password</span>
+          <span class="cluster-input-frame">
+            <span class="cluster-input-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8.5 10V7.5a3.5 3.5 0 0 1 7 0V10M12 14v2.5"/></svg></span>
+            <input name="password" type="password" autocomplete="current-password" required maxlength="4096" placeholder="Your local cluster password">
+          </span>
+        </label>
+        <input type="hidden" name="next_url" value="{{ next_url }}">
+        <div class="form-actions cluster-signin-actions">
+          <button class="button primary" type="submit"><span aria-hidden="true">→</span> Verify admin access</button>
+        </div>
+      </form>
+      <div class="cluster-signin-trust">
+        <span aria-hidden="true">◇</span>
+        <span>Verified against local OpenShift OAuth</span>
+        <i></i>
+        <span>Password never stored</span>
+        <i></i>
+        <span>Temporary OAuth token revoked immediately</span>
+      </div>
+    </div>
+  </div>
+</section>
+<div class="toast" id="action-toast" role="status" aria-live="polite" hidden></div>
+{% endblock %}

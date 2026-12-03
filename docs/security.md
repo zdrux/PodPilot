@@ -489,11 +489,27 @@ or enter investigation-chat/remediation workflows in this release.
 
 ## OpenShift Authentication And Application Roles
 
-PodPilot places an OAuth-aware proxy in front of its Route, accepts identity only
-from that proxy, and maps authenticated identities and selected OpenShift groups
-to application permissions. A
-remote cluster uses its existing identity provider; the disposable SNO lab uses
-its local `podpilot-htpasswd` provider.
+By default (`PODPILOT_AUTH_MODE=delegated`), PodPilot serves its edge-terminated HTTPS Route
+directly from FastAPI on port 8080 without an `oauth-proxy` sidecar, so operators who have accounts
+on target clusters but not on PodPilot's hosting cluster can still use Ask PodPilot:
+
+- Unauthenticated front-door visitors receive an opaque `HttpOnly`, `Secure`, `SameSite=Lax`
+  `podpilot_delegated_session` cookie and the read-only `Delegated Operator` role.
+- Ask conversations are stored in SQLite scoped to a non-reversible SHA-256 prefix of that session
+  ID (never exposing the raw cookie), and delegated cluster tokens remain strictly in API-process
+  memory (`DelegatedSessionVault`). Starting or continuing Ask requires at least one connected
+  delegated cluster.
+- Action mode, Incidents, and all configuration management routes (`/settings/*`, `/memory`,
+  `/settings/connectors`) are hidden and return `403` for non-admin sessions.
+- Administrators authenticate via **Admin sign in** (`/admin/login` → `POST /api/v1/admin/login`),
+  which verifies local OpenShift credentials against the hosting cluster's OAuth service, discards
+  the password, immediately revokes the temporary OAuth token, and verifies membership in
+  `configuration_admin_groups` using `podpilot-role-reader`. Admin sessions live only in API-process
+  memory (`AdminSessionStore`) and re-check group membership on each request.
+
+Legacy `PODPILOT_AUTH_MODE=proxy` remains supported for deployments that place an OAuth-aware proxy
+in front of the Route and forward `X-Forwarded-User`. A remote cluster uses its existing identity
+provider; the disposable SNO lab uses its local `podpilot-htpasswd` provider.
 
 | Configured role | PodPilot permission |
 | --- | --- |

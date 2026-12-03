@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from podpilot_api.auth import Role, StaticRoleResolver, delegated_session_owner
+from podpilot_api.database import build_engine
+from podpilot_api.main import (
+    DELEGATED_SESSION_COOKIE,
+    SYSTEM_CLUSTER_ID,
+    DelegatedLoginError,
+    create_app,
+)
+from podpilot_api.models import Base, Cluster
+from podpilot_api.settings import Settings
+
+
+def _csrf(html: str) -> str:
+    match = re.search(r'<meta name="podpilot-csrf" content="([^"]+)"', html)
+    assert match is not None
+    return match.group(1)
+
+
+def _delegated_app(tmp_path: Path, *, incidents_enabled: bool = True):
+    ca_file = tmp_path / "ca.crt"
+    ca_file.write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    settings = Settings(
+        auth_mode="delegated",
+        incidents_enabled=incidents_enabled,
+        incident_worker_enabled=False,
+        incident_connector_discovery_enabled=False,
+        data_dir=tmp_path,
+        database_url=f"sqlite:///{tmp_path / 'podpilot.db'}",
+        service_account_ca_path=ca_file,
+        service_ca_path=ca_file,
+        adhoc_job_worker_enabled=False,
+        cluster_auto_detect_on_connect=False,
+    )
+    engine = build_engine(settings)
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    resolver = StaticRoleResolver({
+        "alice-admin": Role.READ_WRITE,
+        "bob-user": Role.INVESTIGATOR,
+    })
+    return create_app(settings=settings, role_resolver=resolver)
+
+
+def test_delegated_mode_allows_direct_access_read_only_and_hides_admin_and_incidents(
+    tmp_path: Path,
+) -> None:
+    app = _delegated_app(tmp_path, incidents_enabled=True)
+    with TestClient(app, base_url="https://podpilot.example.com") as client:
+        # Landing route redirects to Ask -> /delegated/connect without requiring X-Forwarded-User.
+        landing = client.get("/", follow_redirects=False)
+        assert landing.status_code == 303
+        assert landing.headers["location"] == "/ask"
+        assert DELEGATED_SESSION_COOKIE in client.cookies
+
+        ask_redirect = client.get("/ask", follow_redirects=False)
+        assert ask_redirect.status_code == 303
+        assert ask_redirect.headers["location"] == "/delegated/connect"
+
+        connect_page = client.get("/delegated/connect")
+        assert connect_page.status_code == 200
+        assert 'href="/admin/login"' in connect_page.text
+        assert 'href="/incidents"' not in connect_page.text
+        assert 'href="/settings/clusters"' not in connect_page.text
+        # Raw session cookie must never be leaked into rendered HTML.
+        raw_sid = client.cookies[DELEGATED_SESSION_COOKIE]
+        assert raw_sid not in connect_page.text
+
+        # Non-admin session cannot access Incidents or Manage endpoints.
+        assert client.get("/incidents").status_code == 403
+        assert client.get("/incidents/fragment").status_code == 403
+        assert client.get("/settings/clusters").status_code == 403
+        assert client.get("/settings/model").status_code == 403
+        assert client.get("/memory").status_code == 403
+
+        # Starting Ask without a connected cluster redirects to /delegated/connect; Action is forbidden.
+        csrf = _csrf(connect_page.text)
+        no_cluster = client.post(
+            "/api/v1/adhoc-conversations",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={
+                "message": "List failing pods",
+                "cluster_ids": json.dumps([SYSTEM_CLUSTER_ID]),
+                "execution_mode": "read_only",
+            },
+            follow_redirects=False,
+        )
+        assert no_cluster.status_code == 303
+        assert no_cluster.headers["location"].startswith("/delegated/connect?")
+
+        action_denied = client.post(
+            "/api/v1/adhoc-conversations",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={
+                "message": "Restart deployment",
+                "cluster_ids": json.dumps([SYSTEM_CLUSTER_ID]),
+                "execution_mode": "action",
+            },
+            follow_redirects=False,
+        )
+        assert action_denied.status_code == 403
+
+
+def test_delegated_mode_admin_login_reuses_group_resolver_and_revokes_temp_token(
+    tmp_path: Path, monkeypatch
+) -> None:
+    revoked_tokens: list[str] = []
+
+    class FakeLoginClient:
+        def __init__(self, **_kwargs):
+            pass
+
+        def login(self, username: str, password: str):
+            if password != "valid-pass":
+                raise DelegatedLoginError("Invalid username or password.")
+            return SimpleNamespace(
+                username=username,
+                uid=f"uid-{username}",
+                token=f"tok-{username}",
+            )
+
+        def revoke(self, token: str):
+            revoked_tokens.append(token)
+            return True
+
+    monkeypatch.setattr("podpilot_api.main.OpenShiftDelegatedLoginClient", FakeLoginClient)
+    app = _delegated_app(tmp_path, incidents_enabled=True)
+
+    with TestClient(app, base_url="https://podpilot.example.com") as client:
+        # Connect a remote cluster first as an unauthenticated-front-door session.
+        with Session(app.state.engine) as db:
+            db.add(Cluster(
+                id="dev-a",
+                name="DEV A",
+                environment="dev",
+                api_url="https://api.dev-a.example.com:6443",
+                is_enabled=True,
+                visibility="shared",
+                created_by="alice-admin",
+                updated_by="alice-admin",
+            ))
+            db.commit()
+
+        connect_page = client.get("/delegated/connect")
+        csrf = _csrf(connect_page.text)
+        connect_resp = client.post(
+            "/api/v1/delegated-sessions/connect",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={
+                "cluster_ids": json.dumps(["dev-a"]),
+                "username": "dev-operator",
+                "password": "valid-pass",
+                "consent": "on",
+            },
+        )
+        assert connect_resp.status_code == 200
+        sid = client.cookies[DELEGATED_SESSION_COOKIE]
+        assert len(app.state.delegated_vault.list_for(
+            session_id=sid, owner=delegated_session_owner(sid)
+        )) == 1
+
+        # Open Admin Sign In page.
+        admin_page = client.get("/admin/login")
+        assert admin_page.status_code == 200
+        csrf = _csrf(admin_page.text)
+
+        # Wrong password -> 401.
+        bad_pw = client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "alice-admin", "password": "wrong"},
+        )
+        assert bad_pw.status_code == 401
+
+        # Valid local OpenShift user NOT in admin group -> 403 and temp token revoked.
+        not_admin = client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "bob-user", "password": "valid-pass"},
+        )
+        assert not_admin.status_code == 403
+        assert "tok-bob-user" in revoked_tokens
+
+        # Valid admin user -> 200, temp token revoked, admin & incidents unlocked,
+        # and existing cluster connections rebound to the admin owner.
+        ok = client.post(
+            "/api/v1/admin/login",
+            headers={"X-PodPilot-CSRF": csrf},
+            data={"username": "alice-admin", "password": "valid-pass"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["username"] == "alice-admin"
+        assert "tok-alice-admin" in revoked_tokens
+        assert len(app.state.delegated_vault.list_for(
+            session_id=sid, owner="alice-admin"
+        )) == 1
+
+        clusters_page = client.get("/settings/clusters")
+        assert clusters_page.status_code == 200
+        assert 'href="/incidents"' in clusters_page.text
+        assert 'data-admin-logout-url="/api/v1/admin/logout"' in clusters_page.text
+        assert client.get("/incidents").status_code == 200
+
+        # Admin sign-out drops back to read-only session while keeping cluster connections.
+        logout = client.post(
+            "/api/v1/admin/logout",
+            headers={"X-PodPilot-CSRF": _csrf(clusters_page.text)},
+        )
+        assert logout.status_code == 200
+        assert client.get("/settings/clusters").status_code == 403
+        assert client.get("/incidents").status_code == 403
+        assert len(app.state.delegated_vault.list_for(
+            session_id=sid, owner=delegated_session_owner(sid)
+        )) == 1
+
+        # Full session logout revokes cluster tokens and redirects to /delegated/connect (not /oauth/sign_out).
+        full_logout = client.get("/session/logout", follow_redirects=False)
+        assert full_logout.status_code == 303
+        assert full_logout.headers["location"] == "/delegated/connect"
+        assert "tok-dev-operator" in revoked_tokens

@@ -10,7 +10,7 @@ spec:
     app.kubernetes.io/name: podpilot
     app.kubernetes.io/component: application
   ports:
-    - name: oauth
-      port: 4180
-      targetPort: oauth
+    - name: http
+      port: 8080
+      targetPort: http
       protocol: TCP

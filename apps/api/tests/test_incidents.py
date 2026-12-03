@@ -1168,16 +1168,14 @@ def test_redaction_preserves_json_structure():
         'password':'[REDACTED]', 'message':'token=[REDACTED] and [REDACTED]'}
 
 
-def test_incident_component_preserves_proxy_args():
+def test_incident_component_does_not_require_oauth_proxy():
     from pathlib import Path
     import yaml
     root=Path(__file__).resolve().parents[3]
-    base=yaml.safe_load((root/'deploy/openshift/workload/deployment.yaml').read_text())
     patch=yaml.safe_load((root/'deploy/openshift/components/incident-response/deployment-patch.yaml').read_text())
-    original=next(c for c in base['spec']['template']['spec']['containers'] if c['name']=='oauth-proxy')['args']
-    updated=next(c for c in patch['spec']['template']['spec']['containers'] if c['name']=='oauth-proxy')['args']
-    assert updated[:-1]==original
-    assert updated[-1]=='--skip-auth-regex=^/api/v1/incident-webhooks/[a-f0-9-]+$'
+    containers=patch['spec']['template']['spec']['containers']
+    assert [c['name'] for c in containers]==['api']
+    assert any(env['name']=='PODPILOT_INCIDENT_SECRET_NAMESPACE' for env in containers[0]['env'])
 
 
 def test_continue_handoff_is_owned_read_only_and_requires_delegation(client):

@@ -352,17 +352,19 @@ admission evaluate the signed-in user. Legacy feature-flag-off agent mode theref
 explicit separately reviewed cluster-read identity and is not furnished by the active overlays.
 No active deployment reads a remote cluster-token Secret; TLS policy is stored per cluster entry.
 
-The current Pod contains the API, OAuth proxy, and tokenless runner. The OpenShift OAuth proxy is the
-only network-facing container and forwards authenticated requests to FastAPI on
-`127.0.0.1:8080`. FastAPI accepts the proxy-supplied username and resolves Read-Write from
-deployment-configured OpenShift groups. Investigator access is group-restricted when an
-Investigator allowlist is configured; when that list is empty, every OAuth-authenticated OpenShift
-user receives Investigator access. Configuration administration is resolved independently. An
-empty Read-Write list grants no write access. The landing route redirects to Ask; Cluster Health is
-not active.
+The current Pod contains the API and tokenless runner (without an OpenShift OAuth proxy sidecar).
+The Service exposes FastAPI directly on port 8080 behind the edge-terminated Route (HTTP redirected
+to HTTPS), with `PODPILOT_AUTH_MODE=delegated`. Visitors receive an opaque `HttpOnly`, `Secure`,
+`SameSite=Lax` session cookie (`podpilot_delegated_session`) and read-only `Delegated Operator`
+access; Ask conversations are scoped to a non-reversible hash of that session ID and still require
+at least one connected delegated cluster before calling the model. Administrators sign in through
+`/admin/login` using their local OpenShift credentials, which FastAPI verifies via the local OAuth
+exchange, immediately revokes the temporary token, and checks against deployment-configured
+`configuration_admin_groups` via `podpilot-role-reader`. Legacy `PODPILOT_AUTH_MODE=proxy` remains
+supported when an upstream OAuth proxy forwards `X-Forwarded-User`. The landing route redirects to
+Ask; Cluster Health is not active.
 The API persists schema state in SQLite on the `podpilot-data` PVC. An init container
-runs Alembic before the application starts. The Service exposes only proxy port
-4180, and the edge-terminated Route redirects HTTP to HTTPS.
+runs Alembic before the application starts.
 
 The Alertmanager adapter uses the projected service
 account token and OpenShift service CA to call the in-cluster v2 API. Dashboard

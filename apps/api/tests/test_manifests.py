@@ -113,19 +113,32 @@ def test_user_delegated_access_has_no_cluster_credential_secret_or_rbac() -> Non
     assert all(item["name"] != "PODPILOT_CLUSTER_CREDENTIAL_STORE" for item in env)
 
 
-def test_oauth_proxy_restarts_when_its_projected_client_token_rotates() -> None:
-    deployment = yaml.safe_load(
-        (ROOT / "deploy" / "openshift" / "workload" / "deployment.yaml").read_text()
-    )
+def test_workload_runs_direct_delegated_auth_without_oauth_proxy() -> None:
+    workload = ROOT / "deploy" / "openshift" / "workload"
+    deployment = yaml.safe_load((workload / "deployment.yaml").read_text())
+    service = yaml.safe_load((workload / "service.yaml").read_text())
+    route = yaml.safe_load((workload / "route.yaml").read_text())
+    network_policy = yaml.safe_load((workload / "network-policy.yaml").read_text())
     pod_spec = deployment["spec"]["template"]["spec"]
-    oauth_proxy = next(
-        container for container in pod_spec["containers"]
-        if container["name"] == "oauth-proxy"
-    )
-    api = next(
-        container for container in pod_spec["containers"]
-        if container["name"] == "api"
-    )
+
+    container_names = [container["name"] for container in pod_spec["containers"]]
+    assert "oauth-proxy" not in container_names
+    assert "api" in container_names
+    api = next(container for container in pod_spec["containers"] if container["name"] == "api")
+    auth_mode_env = next(item for item in api["env"] if item["name"] == "PODPILOT_AUTH_MODE")
+    assert auth_mode_env["value"] == "delegated"
+    assert api["ports"] == [{"name": "http", "containerPort": 8080, "protocol": "TCP"}]
+    assert service["spec"]["ports"] == [
+        {"name": "http", "port": 8080, "targetPort": "http", "protocol": "TCP"}
+    ]
+    assert route["spec"]["port"]["targetPort"] == "http"
+    assert route["spec"]["tls"]["termination"] == "edge"
+    assert network_policy["spec"]["ingress"][0]["ports"] == [
+        {"protocol": "TCP", "port": 8080}
+    ]
+    volume_names = [volume["name"] for volume in pod_spec["volumes"]]
+    assert "oauth-cookie" not in volume_names
+    assert "oauth-runtime" not in volume_names
     projected = next(
         volume for volume in pod_spec["volumes"]
         if volume["name"] == "podpilot-service-account"
@@ -135,36 +148,7 @@ def test_oauth_proxy_restarts_when_its_projected_client_token_rotates() -> None:
         for source in projected["projected"]["sources"]
         if "serviceAccountToken" in source
     )
-    runtime = next(
-        volume for volume in pod_spec["volumes"]
-        if volume["name"] == "oauth-runtime"
-    )
-    supervisor = oauth_proxy["command"][2]
-
     assert token_projection == {"path": "token", "expirationSeconds": 28800}
-    assert runtime["emptyDir"] == {"medium": "Memory", "sizeLimit": "1Mi"}
-    assert oauth_proxy["command"][:2] == ["/bin/sh", "-ec"]
-    assert oauth_proxy["command"][3] == "oauth-proxy"
-    assert "cp /var/run/secrets/kubernetes.io/serviceaccount/token" in supervisor
-    assert '/usr/bin/oauth-proxy "$@" &' in supervisor
-    assert "proxy_pid=$!" in supervisor
-    assert "trap shutdown TERM INT" in supervisor
-    assert "while kill -0 \"$proxy_pid\"" in supervisor
-    assert "sleep 1" in supervisor
-    assert '$(cat /var/run/podpilot-oauth/client-secret)' in supervisor
-    assert '$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)' in supervisor
-    assert 'kill -TERM "$proxy_pid"' in supervisor
-    assert 'wait "$proxy_pid"' in supervisor
-    assert "--client-secret-file=/var/run/podpilot-oauth/client-secret" in oauth_proxy["args"]
-    assert "--cookie-refresh=0" in oauth_proxy["args"]
-    assert "--cookie-refresh=1h" not in oauth_proxy["args"]
-    assert "--cookie-expire=8h" in oauth_proxy["args"]
-    assert any(
-        mount["name"] == "oauth-runtime"
-        and mount["mountPath"] == "/var/run/podpilot-oauth"
-        for mount in oauth_proxy["volumeMounts"]
-    )
-    assert all(mount["name"] != "oauth-runtime" for mount in api["volumeMounts"])
 
 
 def test_workload_preprovisions_empty_model_credential_secret() -> None:
@@ -316,17 +300,12 @@ def test_inventory_ceiling_is_exposed_through_runtime_config() -> None:
     )
     assert runtime["data"]["adhoc_http_probe_timeout_seconds"] == "8"
     assert runtime["data"]["adhoc_http_probe_max_bytes"] == "16384"
-    oauth_proxy = next(
-        container for container in deployment["spec"]["template"]["spec"]["containers"]
-        if container["name"] == "oauth-proxy"
-    )
     api = next(
         container for container in deployment["spec"]["template"]["spec"]["containers"]
         if container["name"] == "api"
     )
     assert api["resources"]["requests"] == {"cpu": "250m", "memory": "384Mi"}
     assert api["resources"]["limits"] == {"cpu": "1500m", "memory": "1Gi"}
-    assert "--upstream-timeout=300s" in oauth_proxy["args"]
     route = yaml.safe_load((workload / "route.yaml").read_text())
     assert route["metadata"]["annotations"]["haproxy.router.openshift.io/timeout"] == "300s"
 

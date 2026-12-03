@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     web_dir: Path = Field(
         default_factory=lambda: Path(__file__).resolve().parents[4] / "apps" / "web"
     )
-    auth_mode: Literal["proxy", "test"] = "proxy"
+    auth_mode: Literal["proxy", "delegated", "test"] = "proxy"
     proxy_user_header: str = "x-forwarded-user"
     role_cache_seconds: int = Field(default=30, ge=0, le=300)
     role_investigator_groups: list[str] = Field(
@@ -154,6 +154,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "The initial audit search range must not exceed the maximum audit range"
             )
+        if self.auth_mode == "delegated":
+            self.delegated_access_enabled = True
         return self
 
 

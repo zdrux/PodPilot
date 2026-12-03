@@ -13,7 +13,7 @@ spec:
     name: podpilot
     weight: 100
   port:
-    targetPort: oauth
+    targetPort: http
   tls:
     termination: edge
     insecureEdgeTerminationPolicy: Redirect

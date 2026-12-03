@@ -18,4 +18,4 @@ spec:
               kubernetes.io/metadata.name: openshift-ingress
       ports:
         - protocol: TCP
-          port: 4180
+          port: 8080

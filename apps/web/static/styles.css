@@ -93,7 +93,7 @@ a { color: inherit; }
 .identity-copy strong, .identity-copy span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .identity-copy strong { font-size: 12px; }
 .identity-copy span { margin-top: 2px; color: var(--muted); font-size: 10px; }
-.signout { color: var(--muted); text-decoration: none; }
+.signout { color: var(--muted); text-decoration: none; background: transparent; border: 0; padding: 0; cursor: pointer; font: inherit; }
 
 .main { min-width: 0; padding: 34px clamp(24px, 4vw, 58px) 22px; }
 .settings-grid { margin-top: 13px; display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(300px, .6fr); gap: 13px; }

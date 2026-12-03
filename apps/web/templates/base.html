@@ -92,7 +92,7 @@
           </div>
         </div>
         {% endif %}
-        {% if incidents_enabled and user is defined and user.role.value >= 20 %}
+        {% if incidents_enabled and user is defined and user.role.value >= 20 and (not delegated_auth_mode or user.can_manage_configuration) %}
         <div class="nav-tree {% if recent_incidents is defined and recent_incidents %}expanded{% endif %}">
           <a class="nav-link {% if request.url.path.startswith('/incidents') %}active{% endif %}" href="/incidents"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4m0 0c5-4 9 4 14 0v10c-5 4-9-4-14 0"/></svg>Incidents</a>
           {% if recent_incidents is defined and recent_incidents %}
@@ -177,6 +177,15 @@
       </nav>
       {% endif %}
 
+      {% if user is defined and delegated_auth_mode and not user.can_manage_configuration %}
+      <nav class="sidebar-admin-nav" aria-label="Administration sign in">
+        <a class="nav-link {% if request.url.path == '/admin/login' %}active{% endif %}" href="/admin/login">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v6c0 5 3.4 9.1 8 10.5 4.6-1.4 8-5.5 8-10.5V6l-8-3Z"/><path d="M9.5 12.5 11.2 14.2 14.8 10.5"/></svg>
+          Admin sign in
+        </a>
+      </nav>
+      {% endif %}
+
       <div class="sidebar-theme-control">
         <span class="sidebar-theme-label">Appearance</span>
         <div class="sidebar-theme-options" role="group" aria-label="Color theme">
@@ -206,12 +215,17 @@
 
       {% if user is defined %}
       <div class="identity-card">
-        <div class="avatar" aria-hidden="true">{{ user.username[0] | upper }}</div>
+        {% set is_guest_session = delegated_auth_mode and user.username.startswith('session:') %}
+        <div class="avatar" aria-hidden="true">{{ 'S' if is_guest_session else (user.username[0] | upper) }}</div>
         <div class="identity-copy">
-          <strong title="{{ user.username }}">{{ user.username }}</strong>
-          <span>{% if ask_first and user.role.value >= 30 %}Read-Write{% else %}{{ user.role.label }}{% endif %}</span>
+          <strong title="{{ user.username }}">{{ 'Local session' if is_guest_session else user.username }}</strong>
+          <span>{% if delegated_auth_mode and user.can_manage_configuration %}Config admin{% elif is_guest_session %}Read-only{% elif ask_first and user.role.value >= 30 %}Read-Write{% else %}{{ user.role.label }}{% endif %}</span>
         </div>
+        {% if delegated_auth_mode and user.can_manage_configuration %}
+        <button class="signout" type="button" data-admin-logout-url="/api/v1/admin/logout" title="Sign out of Admin mode" aria-label="Sign out of Admin mode">↪</button>
+        {% else %}
         <a class="signout" href="/session/logout" title="Clear PodPilot session" aria-label="Clear PodPilot session">↪</a>
+        {% endif %}
       </div>
       {% endif %}
     </aside>

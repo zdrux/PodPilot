@@ -31,11 +31,21 @@ from starlette.background import BackgroundTask
 
 from podpilot_api.write_approvals import WriteApprovalGate
 from podpilot_api.ask_logs import AskLogAnalyst, LOG_EXCERPTS, prepare_log_intent
-from podpilot_api.auth import AuthContext, Role, RoleResolver, auth_dependency
+from podpilot_api.auth import (
+    AuthContext,
+    Role,
+    RoleResolver,
+    auth_dependency,
+    delegated_session_owner,
+)
 from podpilot_api.audit import export_event
 from podpilot_api.repository_admission import admit_repositories
 from podpilot_api.database import build_engine, database_is_ready
-from podpilot_api.delegated_sessions import DelegatedConnection, DelegatedSessionVault
+from podpilot_api.delegated_sessions import (
+    AdminSessionStore,
+    DelegatedConnection,
+    DelegatedSessionVault,
+)
 from podpilot_api.knowledge import (
     ensure_knowledge_fts,
     index_document,
@@ -808,18 +818,29 @@ def _can_edit_cluster(user: AuthContext, cluster: Cluster | None = None) -> bool
     return _can_manage_configuration(user)
 
 
+def _cookie_secure(settings: Settings) -> bool:
+    return settings.auth_mode in {"proxy", "delegated"}
+
+
+def _delegated_mode_enabled(settings: Settings) -> bool:
+    return settings.delegated_access_enabled or settings.auth_mode == "delegated"
+
+
 def _delegated_session_id(request: Request) -> str:
+    state_value = getattr(request.state, "delegated_session_id", "")
+    if isinstance(state_value, str) and 32 <= len(state_value) <= 128:
+        return state_value
     value = request.cookies.get(DELEGATED_SESSION_COOKIE, "").strip()
     return value if 32 <= len(value) <= 128 else ""
 
 
-def _set_delegated_session_cookie(response: RedirectResponse, session_id: str, settings: Settings) -> None:
+def _set_delegated_session_cookie(response, session_id: str, settings: Settings) -> None:
     response.set_cookie(
         DELEGATED_SESSION_COOKIE,
         session_id,
-        secure=settings.auth_mode == "proxy",
+        secure=_cookie_secure(settings),
         httponly=True,
-        samesite="strict",
+        samesite="lax" if settings.auth_mode == "delegated" else "strict",
         max_age=settings.delegated_session_lifetime_seconds,
     )
 
@@ -10530,7 +10551,12 @@ def create_app(
     def workspace_navigation_context(request: Request) -> dict[str, object]:
         """Provide one consistent cluster/session tree to every authenticated page."""
 
-        username = request.headers.get(app_settings.proxy_user_header, "").strip()
+        auth_user = getattr(request.state, "auth_user", None)
+        username = (
+            auth_user.username
+            if auth_user is not None
+            else request.headers.get(app_settings.proxy_user_header, "").strip()
+        )
         if not username:
             return {
                 "workspace_clusters": [],
@@ -10547,6 +10573,10 @@ def create_app(
                 session_id=session_id, owner=username
             )
         } if app_settings.delegated_access_enabled and session_id else set()
+        can_view_incidents = app_settings.incidents_enabled and (
+            app_settings.auth_mode != "delegated"
+            or (auth_user is not None and auth_user.can_manage_configuration)
+        )
         with Session(request.app.state.engine) as db_session:
             rows = list(db_session.scalars(
                 select(Cluster).where(
@@ -10558,11 +10588,11 @@ def create_app(
                 select(FleetIncident)
                 .order_by(FleetIncident.updated_at.desc())
                 .limit(6)
-            )) if app_settings.incidents_enabled else []
+            )) if can_view_incidents else []
             connection_rows = list(db_session.scalars(
                 select(IncidentConnection)
                 .order_by(IncidentConnection.kind, IncidentConnection.name)
-            )) if app_settings.incidents_enabled else []
+            )) if can_view_incidents else []
         clusters: list[dict[str, object]] = []
         for row in rows:
             item = _cluster_summary(row)
@@ -10631,6 +10661,10 @@ def create_app(
         asset_digest.update((app_settings.web_dir / "static" / asset_name).read_bytes())
     templates.env.globals["asset_version"] = asset_digest.hexdigest()[:20]
     templates.env.globals["ask_first"] = app_settings.delegated_access_enabled
+    templates.env.globals["delegated_auth_mode"] = app_settings.auth_mode == "delegated"
+    admin_sessions = AdminSessionStore(
+        lifetime_seconds=app_settings.delegated_session_lifetime_seconds
+    )
 
     def remote_cluster_reader(cluster: Cluster, token: str) -> ReadOnlyExplorer:
         if remote_read_explorer_factory is not None:
@@ -10681,6 +10715,7 @@ def create_app(
         application.state.settings = app_settings
         application.state.incident_service = incident_service
         application.state.engine = build_engine(app_settings)
+        application.state.admin_sessions = admin_sessions
         application.state.delegated_vault = DelegatedSessionVault(
             lifetime_seconds=app_settings.delegated_session_lifetime_seconds
         )
@@ -10788,6 +10823,7 @@ def create_app(
                 application,
                 application.state.delegated_vault.pop_all(),
             )
+            application.state.admin_sessions.pop_all()
             application.state.engine.dispose()
 
     app = FastAPI(
@@ -10985,6 +11021,14 @@ def create_app(
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
+        issued_sid = getattr(request.state, "issued_delegated_session_id", None)
+        if issued_sid:
+            existing_cookies = response.headers.getlist("set-cookie")
+            if not any(
+                cookie.startswith(f"{DELEGATED_SESSION_COOKIE}=")
+                for cookie in existing_cookies
+            ):
+                _set_delegated_session_cookie(response, issued_sid, app_settings)
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; img-src 'self' data:; style-src 'self'; "
             "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
@@ -10997,7 +11041,7 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    current_user = auth_dependency(app_settings, resolver)
+    current_user = auth_dependency(app_settings, resolver, admin_sessions=admin_sessions)
     templates.env.globals["incidents_enabled"] = app_settings.incidents_enabled
     install_incidents(app, incident_service, current_user, templates, _csrf_token, _verify_csrf)
 
@@ -13321,7 +13365,7 @@ def create_app(
         )
         if csrf_is_new:
             response.set_cookie(
-                CSRF_COOKIE, csrf_token, secure=app_settings.auth_mode == "proxy",
+                CSRF_COOKIE, csrf_token, secure=_cookie_secure(app_settings),
                 httponly=True, samesite="strict", max_age=28_800,
             )
         return response
@@ -13545,11 +13589,177 @@ def create_app(
             },
         })
 
+    @app.get("/admin/login", response_class=HTMLResponse)
+    async def admin_login_page(
+        request: Request, user: AuthContext = Depends(current_user)
+    ):
+        if app_settings.auth_mode != "delegated":
+            raise HTTPException(status_code=404, detail="Admin login is not enabled in proxy mode.")
+        raw_next = request.query_params.get("next", "").strip()
+        next_url = (
+            raw_next
+            if raw_next.startswith("/") and not raw_next.startswith("//")
+            else "/settings/clusters"
+        )
+        if user.can_manage_configuration:
+            return RedirectResponse(next_url, status_code=303)
+        csrf_token, csrf_is_new = _csrf_token(request)
+        response = templates.TemplateResponse(
+            request=request,
+            name="admin_login.html",
+            context={
+                "user": user,
+                "csrf_token": csrf_token,
+                "next_url": next_url,
+                "cluster_name": app_settings.cluster_name,
+            },
+        )
+        if csrf_is_new:
+            response.set_cookie(
+                CSRF_COOKIE, csrf_token, secure=_cookie_secure(app_settings),
+                httponly=True, samesite="strict", max_age=28_800,
+            )
+        return response
+
+    @app.post("/api/v1/admin/login")
+    async def admin_login(
+        request: Request, user: AuthContext = Depends(current_user)
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if app_settings.auth_mode != "delegated":
+            raise HTTPException(status_code=404, detail="Admin login is not enabled in proxy mode.")
+        session_id = _delegated_session_id(request) or DelegatedSessionVault.new_session_id()
+        rate_key = f"admin:{session_id}"
+        if not request.app.state.admin_sessions.allow_login(
+            key=rate_key,
+            attempts_per_minute=app_settings.delegated_login_attempts_per_minute,
+        ):
+            raise HTTPException(
+                status_code=429,
+                detail="Too many admin login attempts. Wait one minute and try again.",
+            )
+        form = await _urlencoded(request)
+        username = form.get("username", "").strip()
+        password = form.get("password", "")
+        raw_next = form.get("next_url", "").strip()
+        next_url = (
+            raw_next
+            if raw_next.startswith("/") and not raw_next.startswith("//")
+            else "/settings/clusters"
+        )
+        if not username or not password or len(password) > 4096:
+            raise HTTPException(status_code=422, detail="Enter a valid OpenShift username and password.")
+        with Session(request.app.state.engine, expire_on_commit=False) as db_session:
+            system_cluster = db_session.get(Cluster, SYSTEM_CLUSTER_ID)
+        if system_cluster is None:
+            raise HTTPException(status_code=503, detail="PodPilot system cluster is unavailable.")
+        try:
+            identity = await run_in_threadpool(
+                delegated_login_client(system_cluster).login, username, password
+            )
+        except DelegatedLoginError as exc:
+            with Session(request.app.state.engine) as db_session:
+                db_session.add(AuditEvent(
+                    actor=user.username,
+                    action="admin.login",
+                    outcome="failed",
+                    details_json=json.dumps({"error_type": type(exc).__name__}, sort_keys=True),
+                ))
+                db_session.commit()
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        finally:
+            password = ""
+        # Admin verification only needs the verified local OpenShift username;
+        # immediately revoke the temporary OAuth token rather than retaining it.
+        try:
+            await run_in_threadpool(
+                delegated_login_client(system_cluster).revoke, identity.token
+            )
+        except Exception:
+            pass
+        capability_resolver = getattr(resolver, "can_manage", None)
+        try:
+            can_manage = (
+                bool(await run_in_threadpool(capability_resolver, identity.username))
+                if callable(capability_resolver)
+                else False
+            )
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="OpenShift capability resolution is temporarily unavailable.",
+            ) from exc
+        if not can_manage:
+            with Session(request.app.state.engine) as db_session:
+                db_session.add(AuditEvent(
+                    actor=identity.username,
+                    action="admin.login",
+                    outcome="denied",
+                    details_json=json.dumps({"reason": "not_configuration_admin"}, sort_keys=True),
+                ))
+                db_session.commit()
+            raise HTTPException(
+                status_code=403,
+                detail="This OpenShift user is not in a configured PodPilot administration group.",
+            )
+        request.app.state.admin_sessions.put(
+            session_id=session_id,
+            username=identity.username,
+        )
+        request.app.state.delegated_vault.rebind_owner(
+            session_id=session_id,
+            old_owner=user.username,
+            new_owner=identity.username,
+        )
+        with Session(request.app.state.engine) as db_session:
+            db_session.add(AuditEvent(
+                actor=identity.username,
+                action="admin.login",
+                outcome="authenticated",
+                details_json=json.dumps({"session_owner": user.username}, sort_keys=True),
+            ))
+            db_session.commit()
+        response = JSONResponse({
+            "status": "authenticated",
+            "username": identity.username,
+            "redirect_url": next_url,
+        })
+        _set_delegated_session_cookie(response, session_id, app_settings)
+        return response
+
+    @app.post("/api/v1/admin/logout")
+    async def admin_logout(
+        request: Request, user: AuthContext = Depends(current_user)
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if app_settings.auth_mode != "delegated":
+            raise HTTPException(status_code=404, detail="Admin logout is not enabled in proxy mode.")
+        session_id = _delegated_session_id(request)
+        if session_id:
+            removed = request.app.state.admin_sessions.pop(session_id=session_id)
+            if removed is not None:
+                request.app.state.delegated_vault.rebind_owner(
+                    session_id=session_id,
+                    old_owner=removed.username,
+                    new_owner=delegated_session_owner(session_id),
+                )
+                with Session(request.app.state.engine) as db_session:
+                    db_session.add(AuditEvent(
+                        actor=removed.username,
+                        action="admin.logout",
+                        outcome="signed_out",
+                        details_json="{}",
+                    ))
+                    db_session.commit()
+        return JSONResponse({"status": "signed_out", "redirect_url": "/ask?new=1"})
+
     @app.get("/session/logout")
     async def logout_session(
         request: Request, user: AuthContext = Depends(current_user)
     ) -> RedirectResponse:
         session_id = _delegated_session_id(request)
+        if session_id:
+            request.app.state.admin_sessions.pop(session_id=session_id)
         connections = request.app.state.delegated_vault.pop_session(
             session_id=session_id, owner=user.username
         ) if session_id else []
@@ -13586,7 +13796,12 @@ def create_app(
                 await run_in_threadpool(
                     delegated_login_client(cluster).revoke, connection.token
                 )
-        response = RedirectResponse("/oauth/sign_out", status_code=303)
+        logout_target = (
+            "/delegated/connect"
+            if app_settings.auth_mode == "delegated"
+            else "/oauth/sign_out"
+        )
+        response = RedirectResponse(logout_target, status_code=303)
         response.delete_cookie(DELEGATED_SESSION_COOKIE)
         return response
 
@@ -13689,7 +13904,7 @@ def create_app(
             },
         )
         if csrf_is_new:
-            response.set_cookie(CSRF_COOKIE, csrf_token, secure=app_settings.auth_mode == "proxy",
+            response.set_cookie(CSRF_COOKIE, csrf_token, secure=_cookie_secure(app_settings),
                                 httponly=True, samesite="strict", max_age=28_800)
         return response
 
@@ -13930,7 +14145,7 @@ def create_app(
             },
         )
         if csrf_is_new:
-            response.set_cookie(CSRF_COOKIE, csrf_token, secure=app_settings.auth_mode == "proxy",
+            response.set_cookie(CSRF_COOKIE, csrf_token, secure=_cookie_secure(app_settings),
                                 httponly=True, samesite="strict", max_age=28_800)
         return response
 
@@ -14528,7 +14743,7 @@ def create_app(
         )
         if csrf_is_new:
             response.set_cookie(
-                CSRF_COOKIE, csrf_token, secure=app_settings.auth_mode == "proxy",
+                CSRF_COOKIE, csrf_token, secure=_cookie_secure(app_settings),
                 httponly=True, samesite="strict", max_age=28_800,
             )
         return response
@@ -15110,7 +15325,7 @@ def create_app(
             response.set_cookie(
                 CSRF_COOKIE,
                 csrf_token,
-                secure=app_settings.auth_mode == "proxy",
+                secure=_cookie_secure(app_settings),
                 httponly=True,
                 samesite="strict",
                 max_age=28_800,
@@ -15602,7 +15817,7 @@ def create_app(
         )
         if csrf_is_new:
             response.set_cookie(
-                CSRF_COOKIE, csrf_token, secure=app_settings.auth_mode == "proxy",
+                CSRF_COOKIE, csrf_token, secure=_cookie_secure(app_settings),
                 httponly=True, samesite="strict", max_age=28_800,
             )
         return response
@@ -15861,7 +16076,7 @@ def create_app(
             response.set_cookie(
                 CSRF_COOKIE,
                 csrf_token,
-                secure=app_settings.auth_mode == "proxy",
+                secure=_cookie_secure(app_settings),
                 httponly=True,
                 samesite="strict",
                 max_age=28_800,
@@ -16212,7 +16427,7 @@ def create_app(
             response.set_cookie(
                 CSRF_COOKIE,
                 csrf_token,
-                secure=app_settings.auth_mode == "proxy",
+                secure=_cookie_secure(app_settings),
                 httponly=True,
                 samesite="strict",
                 max_age=28_800,

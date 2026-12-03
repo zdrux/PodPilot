@@ -29,4 +29,4 @@ USER 1001
 
 EXPOSE 8080
 
-CMD ["uvicorn", "podpilot_api.main:app", "--host", "127.0.0.1", "--port", "8080", "--no-access-log"]
+CMD ["uvicorn", "podpilot_api.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
