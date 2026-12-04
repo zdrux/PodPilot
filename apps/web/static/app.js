@@ -700,7 +700,70 @@ window.PodPilotPage.register("app.js", (page) => {
       window.location.assign(url);
     }
   };
+  let smoothScrollFrame = 0;
+  const smoothFollowBottom = (container) => {
+    if (!container) return;
+    if (smoothScrollFrame) return;
+    const glide = () => {
+      smoothScrollFrame = 0;
+      if (!container.isConnected) return;
+      const target = Math.max(0, container.scrollHeight - container.clientHeight);
+      const diff = target - container.scrollTop;
+      if (diff <= 1) {
+        container.scrollTop = target;
+        return;
+      }
+      container.scrollTop += Math.max(1, diff * 0.22);
+      smoothScrollFrame = window.requestAnimationFrame(glide);
+    };
+    smoothScrollFrame = window.requestAnimationFrame(glide);
+  };
+  const stopSmoothFollow = () => {
+    if (smoothScrollFrame) {
+      window.cancelAnimationFrame(smoothScrollFrame);
+      smoothScrollFrame = 0;
+    }
+  };
+  page.cleanup(stopSmoothFollow);
+  document.querySelector(".ask-thread")?.addEventListener("wheel", stopSmoothFollow, {passive: true});
+  document.querySelector(".ask-thread")?.addEventListener("touchstart", stopSmoothFollow, {passive: true});
   const streamAnimateKey = "podpilot-animate-latest-reply";
+  const titleAnimateKey = "podpilot-animate-chat-title";
+  const animateNewChatTitle = () => {
+    let pending = null;
+    try {
+      const raw = window.sessionStorage.getItem(titleAnimateKey);
+      if (raw) {
+        window.sessionStorage.removeItem(titleAnimateKey);
+        pending = JSON.parse(raw);
+      }
+    } catch (_e) { /* optional */ }
+    if (!pending || pending.path !== window.location.pathname || Date.now() - Number(pending.at || 0) > 15000) return;
+    const heading = document.querySelector(".ask-session-title h2");
+    if (!heading) return;
+    const fullTitle = (heading.textContent || "").trim();
+    if (!fullTitle) return;
+    heading.textContent = "";
+    let offset = 0;
+    const step = () => {
+      if (!heading.isConnected) return;
+      const slice = fullTitle.slice(offset, offset + 2);
+      if (slice) {
+        const span = document.createElement("span");
+        span.className = "stream-char-fade";
+        span.textContent = slice;
+        heading.append(span);
+        offset += 2;
+        window.requestAnimationFrame(step);
+      } else {
+        window.setTimeout(() => {
+          if (heading.isConnected) heading.textContent = fullTitle;
+        }, 220);
+      }
+    };
+    window.requestAnimationFrame(step);
+  };
+  animateNewChatTitle();
   const animateLatestAssistantReply = () => {
     let pending = null;
     try {
@@ -871,7 +934,7 @@ window.PodPilotPage.register("app.js", (page) => {
         }
       }
 
-      if (follow && thread) thread.scrollTop = thread.scrollHeight;
+      if (follow && thread) smoothFollowBottom(thread);
       if (stepIndex < steps.length) {
         frameId = window.requestAnimationFrame(tick);
       } else {
@@ -887,11 +950,20 @@ window.PodPilotPage.register("app.js", (page) => {
     const reasoningSelect = modelPicker.querySelector("#reasoning-effort");
     const pickerLabel = modelPicker.querySelector("[data-model-picker-label]");
     const modelPrefKey = "podpilot-selected-chat-model";
+    const reasoningPrefKey = "podpilot-selected-reasoning-effort";
     if (modelSelect) {
       try {
-        const saved = window.sessionStorage.getItem(modelPrefKey);
+        const saved = window.localStorage.getItem(modelPrefKey);
         if (saved && Array.from(modelSelect.options).some((opt) => opt.value === saved)) {
           modelSelect.value = saved;
+        }
+      } catch (_e) { /* optional */ }
+    }
+    if (reasoningSelect && !reasoningSelect.disabled) {
+      try {
+        const savedReasoning = window.localStorage.getItem(reasoningPrefKey);
+        if (savedReasoning && Array.from(reasoningSelect.options).some((opt) => opt.value === savedReasoning)) {
+          reasoningSelect.value = savedReasoning;
         }
       } catch (_e) { /* optional */ }
     }
@@ -911,10 +983,13 @@ window.PodPilotPage.register("app.js", (page) => {
       pickerLabel.title = fullModelName;
     };
     modelSelect?.addEventListener("change", () => {
-      try { window.sessionStorage.setItem(modelPrefKey, modelSelect.value); } catch (_e) { /* optional */ }
+      try { window.localStorage.setItem(modelPrefKey, modelSelect.value); } catch (_e) { /* optional */ }
       syncModelPickerLabel();
     });
-    reasoningSelect?.addEventListener("change", syncModelPickerLabel);
+    reasoningSelect?.addEventListener("change", () => {
+      try { window.localStorage.setItem(reasoningPrefKey, reasoningSelect.value); } catch (_e) { /* optional */ }
+      syncModelPickerLabel();
+    });
     syncModelPickerLabel();
     document.addEventListener("click", (event) => {
       if (modelPicker.open && !modelPicker.contains(event.target)) {
@@ -1691,7 +1766,7 @@ window.PodPilotPage.register("app.js", (page) => {
       let group = phaseGroups.find((item) => item.dataset.progressPhase === phaseName);
       if (!group) {
         group = document.createElement("li");
-        group.className = "progress-phase";
+        group.className = "progress-phase stream-row-fade";
         group.dataset.progressPhase = phaseName;
         const heading = document.createElement("div");
         heading.className = "progress-phase-heading";
@@ -1710,8 +1785,26 @@ window.PodPilotPage.register("app.js", (page) => {
       if (!items) return;
       const item = document.createElement("li");
       if (Number.isFinite(seq)) item.dataset.seq = String(seq);
-      item.textContent = event.message;
       items.append(item);
+      const fullText = String(event.message || "");
+      let offset = 0;
+      const stepFade = () => {
+        if (!item.isConnected) return;
+        const slice = fullText.slice(offset, offset + 3);
+        if (slice) {
+          const span = document.createElement("span");
+          span.className = "stream-char-fade";
+          span.textContent = slice;
+          item.append(span);
+          offset += 3;
+          window.requestAnimationFrame(stepFade);
+        } else {
+          window.setTimeout(() => {
+            if (item.isConnected) item.textContent = fullText;
+          }, 220);
+        }
+      };
+      window.requestAnimationFrame(stepFade);
       const progressItemsPerPhase = phaseName === "agent_command" ? 5 : 3;
       while (items.children.length > progressItemsPerPhase) items.firstElementChild?.remove();
     };
@@ -1731,7 +1824,10 @@ window.PodPilotPage.register("app.js", (page) => {
       const followUpdates = nearScrollEnd(thread);
       const previousTop = thread?.scrollTop;
       appendPhaseUpdate(event, seq);
-      if (thread) thread.scrollTop = followUpdates ? thread.scrollHeight : previousTop;
+      if (thread) {
+        if (followUpdates) smoothFollowBottom(thread);
+        else thread.scrollTop = previousTop;
+      }
     };
     const finish = (payload) => {
       const thread = pendingRun.closest(".ask-thread");
@@ -1887,6 +1983,12 @@ window.PodPilotPage.register("app.js", (page) => {
         if (!response.ok) {
           const payload = await response.json().catch(() => ({}));
           throw new Error(payload.detail || "PodPilot could not investigate this question.");
+        }
+        if (window.location.pathname === "/ask") {
+          try {
+            const nextPath = new URL(response.url, window.location.href).pathname;
+            window.sessionStorage.setItem(titleAnimateKey, JSON.stringify({path: nextPath, at: Date.now()}));
+          } catch (_error) { /* optional */ }
         }
         softNavigate(response.url);
       } catch (error) {
