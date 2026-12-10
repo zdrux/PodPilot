@@ -64,6 +64,27 @@
           {% elif message.role == 'assistant' and message.answer_mode == 'evidence_based' %}
           <span class="answer-status answer-status-grounded" tabindex="0" data-tooltip="Cluster-specific claims are backed by the cited observations{% if message.activity and message.activity.conclusion_status == 'unresolved' %}, but the overall conclusion remains unresolved{% endif %}." aria-label="Evidence-backed{% if message.activity and message.activity.conclusion_status == 'unresolved' %}, unresolved conclusion{% endif %}.">Evidence-backed{% if message.activity and message.activity.conclusion_status == 'unresolved' %} · unresolved{% endif %}</span>
           {% elif message.answer_mode %}<span>{{ message.answer_mode | replace('_', ' ') }}</span>{% endif %}
+          {% if message.role == 'assistant' and message.activity and message.activity.memory_used %}
+          <details class="message-model-diagnostics message-memory-used">
+            <summary><span class="ask-memory-dot is-used" aria-hidden="true"></span>Memory · {{ message.activity.memory_used | length }} note{% if message.activity.memory_used | length != 1 %}s{% endif %}</summary>
+            <div class="message-memory-body">
+              <p class="message-memory-trust">Curated guidance matched for this turn — never replaces live cluster evidence.</p>
+              <ul class="message-memory-list">
+                {% for mem in message.activity.memory_used %}
+                <li>
+                  <strong>{{ mem.title }}</strong>
+                  <span>
+                    {% if mem.cluster_name %}{{ mem.cluster_name }} · {% endif %}
+                    {% if mem.match_source == 'hybrid' %}Hybrid{% elif mem.match_source == 'vector' %}Vector{% else %}Lexical{% endif %}
+                    {% if mem.similarity is not none %} {{ '%.2f' | format(mem.similarity) }}{% endif %}
+                    {% if mem.stage == 'tool' %} · mid-turn search{% endif %}
+                  </span>
+                </li>
+                {% endfor %}
+              </ul>
+            </div>
+          </details>
+          {% endif %}
           {% if message.role == 'assistant' and ((message.model_diagnostics and message.model_diagnostics.call_count) or message.reply_duration_ms is not none) %}
           <details class="message-model-diagnostics">
             <summary>Model usage</summary>

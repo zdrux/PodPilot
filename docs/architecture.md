@@ -430,19 +430,25 @@ Aggregate application-log rankings similarly discover the conventional
 `openshift-logging/logging-loki` Route and use the registered cluster bearer token.
 
 Cluster memory stores curated Markdown or text as immutable
-versions in SQLite and indexes heading-aware bounded chunks with FTS5. Configuration administrators
+versions in SQLite, indexes heading-aware bounded chunks with FTS5, and optionally stores
+L2-normalized float32 chunk embeddings in `knowledge_chunk_embeddings` when the active model
+profile configures an `embedding_model`. Configuration administrators
 create, revise, enable, and disable entries; Investigators can preview retrieval.
 Normal code filters candidates by current version, enabled and reviewed state,
-expiry, optional namespace, sensitivity, and target eligibility before BM25 ranking.
+expiry, optional namespace, sensitivity, and target eligibility before ranking.
+When embeddings are available, retrieval runs hybrid FTS5 BM25 + cosine similarity (with a
+minimum similarity threshold so unrelated queries add zero chunks) merged via Reciprocal Rank
+Fusion, and cleanly falls back to FTS5 otherwise.
 An entry is eligible when it is global (no targets), explicitly selects the cluster,
 or all of its required key/value tags match the cluster. Explicit and tag matches use
 OR semantics. Search
 input is tokenized into a bounded quoted expression rather than accepted as raw
 FTS syntax. Restricted entries are visible only to read/write operators and are never supplied
 to Ask workers. Eligible internal entries are supplied to planning and answer prompts
-with their applicable cluster identity and an explicit guidance-only trust label; they
-cannot define tools, authorize reads, replace live evidence, or serve as citations for
-current cluster state.
+with their applicable cluster identity and an explicit guidance-only trust label, and the
+delegated Ask agent may also call `search_cluster_memory` mid-investigation against any
+selected cluster; memory entries cannot define tools, authorize reads, replace live evidence,
+or serve as citations for current cluster state.
 
 Incident investigation is diagnosis-only. It produces evidence and recommendations,
 but does not generate executable remediation proposals, perform mutation dry-runs,

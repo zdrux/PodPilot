@@ -4,18 +4,71 @@
 {% block content %}
 <div class="admin-config-frame">
 <header class="topbar admin-config-header"><div><p class="eyebrow">Knowledge</p><h1>Cluster memory</h1><p class="subtitle">Save cluster notes and guidance that Ask PodPilot uses across your clusters.</p></div><div class="topbar-actions"><a class="button primary" href="/memory">New memory</a></div></header>
+{% if vector_stats is defined %}
+<section class="memory-vector-strip" aria-label="Vector index status">
+  <div class="memory-vector-metric">
+    <span class="memory-vector-label">Retrieval mode</span>
+    <strong class="memory-vector-mode is-{{ vector_stats.mode }}">
+      <span class="memory-vector-dot" aria-hidden="true"></span>
+      {{ vector_stats.mode_label }}
+    </strong>
+  </div>
+  <div class="memory-vector-metric">
+    <span class="memory-vector-label">Embedding model</span>
+    {% if vector_stats.active_embedding_model %}
+    <strong><code>{{ vector_stats.active_embedding_model }}</code>{% if vector_stats.dimensions %} <small>({{ vector_stats.dimensions | join(', ') }}-dim)</small>{% endif %}</strong>
+    {% else %}
+    <strong class="memory-vector-muted">Not configured · <a href="/settings/model">Configure in Model settings</a></strong>
+    {% endif %}
+  </div>
+  <div class="memory-vector-metric">
+    <span class="memory-vector-label">Indexed chunks</span>
+    <strong>{{ vector_stats.matching_model_chunks if vector_stats.active_embedding_model else vector_stats.embedded_chunks }} / {{ vector_stats.total_chunks }} <small>vector</small> · {{ vector_stats.total_chunks }} <small>FTS5</small></strong>
+  </div>
+  <div class="memory-vector-metric">
+    <span class="memory-vector-label">SQLite vector store</span>
+    <strong>{% if vector_stats.vector_bytes >= 1048576 %}{{ '%.1f' | format(vector_stats.vector_bytes / 1048576) }} MiB{% elif vector_stats.vector_bytes >= 1024 %}{{ '%.1f' | format(vector_stats.vector_bytes / 1024) }} KiB{% else %}{{ vector_stats.vector_bytes }} B{% endif %} <small>· min cosine {{ vector_stats.min_similarity }}</small></strong>
+  </div>
+</section>
+{% endif %}
 <div class="memory-layout admin-config-layout">
   <aside class="panel settings-panel admin-config-directory">
     <div class="panel-header"><div><p class="eyebrow">Saved entries</p><h2>{{ documents | length }} entries</h2></div></div>
-    {% if documents %}<ul class="memory-document-list">{% for item in documents %}<li class="{% if selected and selected.id == item.id %}selected{% endif %}"><a href="/memory?edit={{ item.id }}"><span><strong>{{ item.title }}</strong>{% if not item.is_enabled %}<em>Disabled</em>{% endif %}</span><small>{{ item.source_type | replace('_',' ') }}</small><small>{% if item.target_cluster_ids_json == '[]' and item.target_tags_json == '{}' and not item.namespace %}All clusters &amp; chats{% else %}{% if item.target_cluster_ids_json == '[]' and item.target_tags_json == '{}' %}All clusters{% else %}Targeted clusters{% endif %}{% if item.namespace %} · {{ item.namespace }}{% endif %}{% endif %}</small></a></li>{% endfor %}</ul>{% else %}<div class="side-empty"><strong>No memory entries yet</strong><p>Add a cluster fact or runbook so Ask PodPilot can use it in future chats.</p></div>{% endif %}
+    {% if documents %}<ul class="memory-document-list">{% for item in documents %}{% set doc_vec = vector_stats.per_document.get(item.id) if vector_stats is defined else None %}<li class="{% if selected and selected.id == item.id %}selected{% endif %}"><a href="/memory?edit={{ item.id }}"><span><strong>{{ item.title }}</strong>{% if not item.is_enabled %}<em>Disabled</em>{% endif %}</span>{% if doc_vec %}<small>{{ doc_vec.chunks }} chunk{% if doc_vec.chunks != 1 %}s{% endif %} · {% if doc_vec.embedded > 0 %}Vector + FTS{% else %}FTS only{% endif %}</small>{% endif %}<small>{% if item.target_cluster_ids_json == '[]' and item.target_tags_json == '{}' and not item.namespace %}All clusters &amp; chats{% else %}{% if item.target_cluster_ids_json == '[]' and item.target_tags_json == '{}' %}All clusters{% else %}Targeted clusters{% endif %}{% if item.namespace %} · {{ item.namespace }}{% endif %}{% endif %}</small></a></li>{% endfor %}</ul>{% else %}<div class="side-empty"><strong>No memory entries yet</strong><p>Add a cluster fact or runbook so Ask PodPilot can use it in future chats.</p></div>{% endif %}
   </aside>
   <section class="panel settings-panel admin-config-editor">
     <div class="panel-header"><div><p class="eyebrow">{% if selected %}Edit entry{% else %}New entry{% endif %}</p><h2>{% if selected %}Update memory{% else %}Add memory{% endif %}</h2></div></div>
     <form id="knowledge-form" class="settings-form admin-config-form" data-save-url="/api/v1/knowledge">
       <input type="hidden" name="logical_id" value="{{ selected.logical_id if selected else '' }}">
-      <div class="admin-form-step"><span class="cluster-signin-step-number">1</span><div><strong>Memory content</strong><small>Capture the cluster fact, runbook, or guidance you want Ask PodPilot to remember.</small></div></div>
-      <div class="field-row"><label>Title<input name="title" required maxlength="253" value="{{ selected.title if selected else '' }}"></label><label>Type<select name="source_type"><option value="cluster_fact" {% if not selected or selected.source_type == 'cluster_fact' %}selected{% endif %}>Cluster fact</option><option value="runbook" {% if selected and selected.source_type == 'runbook' %}selected{% endif %}>Runbook</option><option value="incident_summary" {% if selected and selected.source_type == 'incident_summary' %}selected{% endif %}>Incident summary</option><option value="product_knowledge" {% if selected and selected.source_type == 'product_knowledge' %}selected{% endif %}>Product knowledge</option></select></label></div>
-      <label>Content (Markdown or text)<textarea name="content" rows="12" maxlength="100000" required>{{ selected.content if selected else '' }}</textarea><small>Credentials and common secret patterns are redacted before saving.</small></label>
+      <input type="hidden" name="source_type" value="{{ selected.source_type if selected else 'cluster_fact' }}">
+      <div class="admin-form-step"><span class="cluster-signin-step-number">1</span><div><strong>Memory content</strong><small>Capture cluster-specific quirks, runbooks, or postmortem lessons for Ask PodPilot.</small></div></div>
+      <label>Title<input name="title" required maxlength="253" placeholder="e.g. 503 / TLS failures from rotated serving-cert PKCS12 keystores" value="{{ selected.title if selected else '' }}"></label>
+      <div class="memory-content-field">
+        <div class="memory-content-header">
+          <label for="memory-content-textarea">Content (Markdown or text)</label>
+          <div class="memory-content-actions">
+            <button
+              class="button secondary compact-button"
+              type="button"
+              data-memory-improve
+              data-improve-url="/api/v1/knowledge/improve"
+              {% if not improve_model_ready %}disabled title="Configure and test an active model in Model settings to use AI draft improvement."{% else %}title="Structure and clarify this draft using {{ improve_model_label or 'the active model' }} without auto-saving."{% endif %}
+            >Improve draft</button>
+            <button class="button secondary compact-button" type="button" data-memory-undo hidden>Undo</button>
+          </div>
+        </div>
+        <details class="memory-writing-tips">
+          <summary>Writing tips for better retrieval</summary>
+          <ul>
+            <li><strong>Lead with caller symptoms:</strong> Include the errors operators actually report (for example, <code>HTTP 503</code>, <code>TLS handshake failure</code>, or <code>ImagePullBackOff</code>).</li>
+            <li><strong>Explain the cluster quirk:</strong> State what differs from stock OpenShift (manual PKCS#12 keystores, egress proxies, custom IngressControllers).</li>
+            <li><strong>List read-only checks:</strong> Name the exact signals to compare (for example, Secret <code>notBefore</code> vs. Pod <code>startTime</code>, annotations, or router logs).</li>
+            <li><strong>Scope tightly below:</strong> Bind to specific clusters, tags, or namespaces so notes only surface where relevant.</li>
+          </ul>
+        </details>
+        <textarea id="memory-content-textarea" name="content" rows="12" maxlength="100000" required placeholder="Describe the symptoms, what makes this cluster different, and what read-only checks confirm the issue...">{{ selected.content if selected else '' }}</textarea>
+        <small>Credentials and common secret patterns are redacted before saving or improving with AI.</small>
+      </div>
       <div class="admin-form-step admin-form-divider"><span class="cluster-signin-step-number">2</span><div><strong>Retrieval scope</strong><small>Optional. Selecting nothing applies this memory to all clusters and all chats.</small></div></div>
       <fieldset class="knowledge-targets"><legend>Explicit clusters</legend><p class="muted-copy">Optional. Leave unchecked to apply to all clusters.</p>{% for cluster in clusters %}<label class="checkbox-field"><input type="checkbox" value="{{ cluster.id }}" data-knowledge-cluster data-cluster-name="{{ cluster.name }}" data-cluster-tags='{{ cluster.tags | tojson }}' {% if cluster.id in selected_target_ids %}checked{% endif %}><span>{{ cluster.name }}{% if cluster.tags %}<small class="cluster-tag-summary">{% for key, value in cluster.tags.items() %}{{ key }}{% if value %}:{{ value }}{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</small>{% endif %}</span></label>{% endfor %}</fieldset>
       <input type="hidden" name="target_cluster_ids_json" data-knowledge-cluster-ids value='{{ selected_target_ids | tojson }}'>

@@ -108,13 +108,26 @@ window.PodPilotPage.register("app.js", (page) => {
   };
   syncConfigDisclosures(activeTheme);
   page.on(document, 'invalid', (event) => {
-    if (document.documentElement.dataset.theme !== 'orange' || !(event.target instanceof Element)) return;
+    if (!(event.target instanceof Element)) return;
     let parent = event.target.parentElement;
     while (parent) {
       if (parent instanceof HTMLDetailsElement) parent.open = true;
       parent = parent.parentElement;
     }
   }, true);
+
+  const modelTlsSelect = document.querySelector('[data-model-tls-mode]');
+  if (modelTlsSelect instanceof HTMLSelectElement) {
+    const customCaField = document.querySelector('[data-model-custom-ca]');
+    const tlsWarning = document.querySelector('[data-model-tls-warning]');
+    const syncModelTlsFields = () => {
+      const mode = modelTlsSelect.value;
+      if (customCaField) customCaField.hidden = mode !== 'custom_ca';
+      if (tlsWarning) tlsWarning.hidden = mode !== 'insecure' && mode !== 'plaintext';
+    };
+    syncModelTlsFields();
+    modelTlsSelect.addEventListener('change', syncModelTlsFields);
+  }
 
   const themeOptions = Array.from(document.querySelectorAll("[data-theme-option]"));
   const applyTheme = (nextTheme) => {
@@ -425,6 +438,71 @@ window.PodPilotPage.register("app.js", (page) => {
 
   const knowledgeForm = document.querySelector("#knowledge-form");
   if (knowledgeForm?.dataset.saveUrl) {
+    const improveBtn = knowledgeForm.querySelector("[data-memory-improve]");
+    const undoBtn = knowledgeForm.querySelector("[data-memory-undo]");
+    const titleInput = knowledgeForm.querySelector('input[name="title"]');
+    const contentInput = knowledgeForm.querySelector('textarea[name="content"]');
+    let previousDraft = null;
+    if (improveBtn instanceof HTMLButtonElement && contentInput instanceof HTMLTextAreaElement) {
+      improveBtn.addEventListener("click", async () => {
+        if (!csrf || !improveBtn.dataset.improveUrl) return;
+        const draftContent = contentInput.value.trim();
+        if (draftContent.length < 10) {
+          showToast("Write a short note (10+ characters) first, then click Improve draft.", true);
+          contentInput.focus();
+          return;
+        }
+        const originalLabel = improveBtn.textContent;
+        improveBtn.disabled = true;
+        improveBtn.textContent = "Improving…";
+        try {
+          const payload = new URLSearchParams({
+            title: titleInput instanceof HTMLInputElement ? titleInput.value : "",
+            content: contentInput.value,
+          });
+          const response = await fetch(improveBtn.dataset.improveUrl, {
+            method: "POST",
+            headers: {
+              "X-PodPilot-CSRF": csrf,
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: payload.toString(),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok) {
+            showToast(data.detail || "Unable to improve draft.", true);
+            return;
+          }
+          previousDraft = {
+            title: titleInput instanceof HTMLInputElement ? titleInput.value : "",
+            content: contentInput.value,
+          };
+          if (titleInput instanceof HTMLInputElement && data.title) {
+            titleInput.value = data.title;
+          }
+          if (data.content) {
+            contentInput.value = data.content;
+          }
+          if (undoBtn instanceof HTMLButtonElement) undoBtn.hidden = false;
+          showToast(`Draft improved with ${data.model || "active model"}. Review before saving.`);
+        } catch (_err) {
+          showToast("Unable to reach PodPilot to improve the draft.", true);
+        } finally {
+          improveBtn.disabled = false;
+          improveBtn.textContent = originalLabel;
+        }
+      });
+    }
+    if (undoBtn instanceof HTMLButtonElement && contentInput instanceof HTMLTextAreaElement) {
+      undoBtn.addEventListener("click", () => {
+        if (!previousDraft) return;
+        if (titleInput instanceof HTMLInputElement) titleInput.value = previousDraft.title;
+        contentInput.value = previousDraft.content;
+        previousDraft = null;
+        undoBtn.hidden = true;
+        showToast("Restored previous draft.");
+      });
+    }
     const knowledgeClusterIds = knowledgeForm.querySelector("[data-knowledge-cluster-ids]");
     const knowledgeClusterBoxes = Array.from(knowledgeForm.querySelectorAll("[data-knowledge-cluster]"));
     const syncKnowledgeClusters = () => {

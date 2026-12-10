@@ -422,7 +422,7 @@ def test_chat_completions_delegated_agent_returns_structured_shell_call(inventor
     assert request["tools"][0]["function"]["name"] == "execute_shell"
     assert [item["function"]["name"] for item in request["tools"]] == [
         "execute_shell", "discover_resources", *(["discover_inventory"] if inventory_enabled else []), "pod_health_summary", "http_probe",
-        "query_audit_events", "pod_logs", "query_metrics", "finish_investigation",
+        "query_audit_events", "pod_logs", "query_metrics", "search_cluster_memory", "finish_investigation",
     ]
     assert "workload_health_summary" not in [t["function"]["name"] for t in request["tools"]]
     descriptions = {t["function"]["name"]: t["function"]["description"] for t in request["tools"]}

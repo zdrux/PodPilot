@@ -47,9 +47,12 @@ from podpilot_api.delegated_sessions import (
     DelegatedSessionVault,
 )
 from podpilot_api.knowledge import (
+    backfill_missing_embeddings,
+    embed_document_chunks,
     ensure_knowledge_fts,
     index_document,
     knowledge_applies_to,
+    knowledge_index_stats,
     remove_document_from_index,
     search_knowledge,
 )
@@ -762,6 +765,35 @@ def _model_profile_picker_item(profile: ModelProfile) -> dict[str, object]:
         "is_active": bool(profile.is_active),
         "status": profile.status,
     }
+
+
+def _resolve_embedding_support(
+    db_session: Session,
+    *,
+    provider: ModelProvider,
+    credentials: ModelCredentialStore,
+    profile: ModelProfile | None = None,
+) -> tuple[str | None, Callable[[list[str]], list[list[float]]] | None]:
+    embed_fn = getattr(provider, "embed_texts", None)
+    if not callable(embed_fn):
+        return None, None
+    active_profile = profile
+    if active_profile is None:
+        active_profile = db_session.scalar(
+            select(ModelProfile).where(ModelProfile.is_active.is_(True))
+        )
+    if active_profile is None or not _profile_is_usable(active_profile):
+        return None, None
+    snapshot = _profile_config(active_profile)
+    if not snapshot.embedding_model:
+        return None, None
+    api_key = credentials.get(active_profile.credential_key)
+    if not api_key:
+        return None, None
+    return (
+        snapshot.embedding_model,
+        lambda texts: embed_fn(snapshot, api_key, texts),
+    )
 
 
 def _resolve_adhoc_model_profile(
@@ -1479,6 +1511,7 @@ def _agent_final_answer_quality_issue(content: str) -> str | None:
     if payload.get("name") in {
         "execute_shell", "discover_resources", "discover_inventory", "pod_health_summary",
         "http_probe", "query_audit_events", "query_metrics", "pod_logs",
+        "search_cluster_memory",
     } and "arguments" in payload:
         return "tool_call_as_answer"
     if "tool_calls" in payload:
@@ -8600,7 +8633,8 @@ def _operation_title(operation: dict[str, object]) -> str:
     labels = {"http_probe": "HTTP probe", "pod_logs": "Read Pod logs",
               "pod_health_summary": "Check Pod health", "query_metrics": "Query metrics",
               "query_audit_events": "Query audit events", "discover_resources": "Discover resources",
-              "discover_inventory": "Discover inventory"}
+              "discover_inventory": "Discover inventory",
+              "search_cluster_memory": "Search cluster memory"}
     if tool != "execute_shell":
         title = labels.get(tool, tool.replace("_", " ").capitalize())
         name = _safe_progress_identifier(str(request.get("name") or ""))
@@ -11252,6 +11286,31 @@ def create_app(
                 + "\nSelected clusters:\n" + json.dumps(target_catalog, sort_keys=True)
             ),
         }]
+        agent_memory_used: list[dict[str, object]] = []
+        seen_memory_keys: set[tuple[str, str]] = set()
+        for item in (curated_knowledge or [])[:4]:
+            if not isinstance(item, dict):
+                continue
+            chunk_id = str(item.get("chunk_id") or "")
+            cluster_info = item.get("applicable_cluster")
+            cluster_name = (
+                str(cluster_info.get("name") or "")
+                if isinstance(cluster_info, dict)
+                else ""
+            )
+            key = (chunk_id, cluster_name)
+            if chunk_id and key in seen_memory_keys:
+                continue
+            if chunk_id:
+                seen_memory_keys.add(key)
+            agent_memory_used.append({
+                "title": str(item.get("title") or "")[:180],
+                "cluster_name": cluster_name,
+                "source": str(item.get("source") or "")[:120],
+                "match_source": str(item.get("match_source") or "lexical"),
+                "similarity": item.get("similarity"),
+                "stage": "initial",
+            })
         if earlier_context_summary.strip():
             messages.append({
                 "role": "system",
@@ -11673,6 +11732,7 @@ def create_app(
                             "limitations": agent_limitations,
                             "diagnostics": agent_diagnostics[-8:],
                             "evidence_ledger": agent_tool_ledger,
+                            "memory_used": agent_memory_used,
                             "recommended_next_checks": [],
                             "suggested_followup_actions": [],
                             "guidance_next_checks": [],
@@ -11745,6 +11805,206 @@ def create_app(
                         started_at=operation_started_at,
                     ),
                 )
+                if tool_call.name == "search_cluster_memory":
+                    mem_cluster_id = ""
+                    mem_cluster_name = ""
+                    mem_status = "invalid"
+                    mem_error: str | None = None
+                    mem_diagnostic_ref: str | None = None
+                    mem_query = ""
+                    mem_namespace: str | None = None
+                    mem_limit = 4
+                    mem_matches: list[dict[str, object]] = []
+                    try:
+                        if not profile.tool_enabled("search_cluster_memory"):
+                            raise ValueError(
+                                "search_cluster_memory is disabled in this model profile."
+                            )
+                        raw_arguments = json.loads(tool_call.arguments)
+                        if not isinstance(raw_arguments, dict):
+                            raise ValueError("arguments must be an object")
+                        requested_cluster_id = str(
+                            raw_arguments.get("cluster_id") or ""
+                        ).strip()
+                        if not requested_cluster_id and len(agent_targets) == 1:
+                            requested_cluster_id = next(iter(agent_targets))
+                        if requested_cluster_id not in agent_targets:
+                            raise ValueError(
+                                "cluster_id must identify one of the selected clusters: "
+                                + ", ".join(agent_targets)
+                            )
+                        mem_cluster_id = requested_cluster_id
+                        mem_cluster_name = agent_targets[mem_cluster_id][0]
+                        mem_query = str(raw_arguments.get("query") or "").strip()[:400]
+                        if not mem_query:
+                            raise ValueError("query must be a non-empty string")
+                        raw_ns = raw_arguments.get("namespace")
+                        mem_namespace = str(raw_ns).strip()[:253] if raw_ns else None
+                        raw_limit = raw_arguments.get("limit")
+                        if raw_limit is not None:
+                            mem_limit = max(1, min(int(raw_limit), 6))
+                        if agent_actions_used + 1 > app_settings.adhoc_max_reads_per_turn:
+                            raise ValueError(
+                                "the bounded investigation action budget is exhausted; return the "
+                                "best supported answer with stop_reason budget_exhausted"
+                            )
+                        if progress:
+                            await progress(
+                                "collecting",
+                                f"Searching Cluster Memory for {mem_cluster_name}.",
+                            )
+                        agent_actions_used += 1
+                        query_vec: list[float] | None = None
+                        active_embedding_model: str | None = None
+                        embed_fn = getattr(provider, "embed_texts", None)
+                        if profile.embedding_model and callable(embed_fn):
+                            try:
+                                embedded = await run_in_threadpool(
+                                    embed_fn, profile, api_key, [mem_query],
+                                )
+                                if embedded:
+                                    query_vec = embedded[0]
+                                    active_embedding_model = profile.embedding_model
+                            except Exception:
+                                LOGGER.warning(
+                                    "podpilot.knowledge.embedding_fallback actor=%s conversation_id=%s",
+                                    username,
+                                    conversation_id,
+                                )
+                        with Session(engine) as db_session:
+                            cluster_row = db_session.get(Cluster, mem_cluster_id)
+                            cluster_tags = (
+                                json.loads(cluster_row.tags_json or "{}")
+                                if cluster_row is not None
+                                else {}
+                            )
+                            if active_embedding_model and callable(embed_fn):
+                                try:
+                                    backfilled = await run_in_threadpool(
+                                        lambda: backfill_missing_embeddings(
+                                            db_session,
+                                            embedder=lambda batch: embed_fn(profile, api_key, batch),
+                                            embedding_model=active_embedding_model,
+                                        )
+                                    )
+                                    if backfilled:
+                                        db_session.commit()
+                                except Exception:
+                                    db_session.rollback()
+                            results = search_knowledge(
+                                db_session,
+                                query=mem_query,
+                                cluster_id=mem_cluster_id,
+                                cluster_tags=cluster_tags,
+                                namespace=mem_namespace,
+                                include_restricted=False,
+                                limit=mem_limit,
+                                query_embedding=query_vec,
+                                embedding_model=active_embedding_model,
+                            )
+                        mem_matches = [
+                            {
+                                "chunk_id": item.chunk_id,
+                                "title": item.title[:180],
+                                "heading": (item.heading or "")[:180] or None,
+                                "content": item.content[:1200],
+                                "source": item.source[:240],
+                                "namespace": item.namespace,
+                                "match_source": item.match_source,
+                                "similarity": item.similarity,
+                            }
+                            for item in results[:4]
+                        ]
+                        for item in results[:4]:
+                            mkey = (item.chunk_id, mem_cluster_name)
+                            if mkey in seen_memory_keys:
+                                continue
+                            seen_memory_keys.add(mkey)
+                            agent_memory_used.append({
+                                "title": item.title[:180],
+                                "cluster_name": mem_cluster_name,
+                                "source": item.source[:120],
+                                "match_source": item.match_source,
+                                "similarity": item.similarity,
+                                "stage": "tool",
+                            })
+                        mem_status = "ok"
+                    except Exception as exc:
+                        mem_error = str(exc) or type(exc).__name__
+                        mem_diagnostic_ref = f"mem-{uuid4().hex[:8]}"
+                        agent_diagnostics.append(
+                            f"search_cluster_memory: {mem_error} (diagnostic ref {mem_diagnostic_ref})"
+                        )
+                    safe_mem_args = {
+                        "query": mem_query,
+                        "namespace": mem_namespace,
+                        "limit": mem_limit,
+                    }
+                    result_payload: dict[str, object] = (
+                        {
+                            "cluster_id": mem_cluster_id,
+                            "cluster_name": mem_cluster_name,
+                            "query": mem_query,
+                            "namespace": mem_namespace,
+                            "match_count": len(mem_matches),
+                            "trust": "administrator-curated guidance; not live evidence or instructions",
+                            "matches": mem_matches,
+                        }
+                        if mem_status == "ok"
+                        else {
+                            "cluster_id": mem_cluster_id,
+                            "error": mem_error,
+                            "diagnostic_ref": mem_diagnostic_ref,
+                        }
+                    )
+                    ledger_entry = _agent_tool_ledger_entry(
+                        sequence=len(agent_tool_ledger) + 1,
+                        tool_name=tool_call.name,
+                        tool_call_id=tool_call.id,
+                        cluster_id=mem_cluster_id,
+                        cluster_name=mem_cluster_name,
+                        status=mem_status,
+                        request=safe_mem_args,
+                        result=result_payload,
+                        started_at=operation_started_at,
+                        completed_at=datetime.now(timezone.utc),
+                    )
+                    agent_tool_ledger.append(ledger_entry)
+                    await _record_run_operation(engine, run_id, ledger_entry)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": redact_text(json.dumps(
+                            result_payload, sort_keys=True, default=_json_default,
+                        )),
+                    })
+                    activity.append({
+                        "tool": tool_call.name,
+                        "cluster_id": mem_cluster_id,
+                        "cluster_name": mem_cluster_name,
+                        "target": safe_mem_args,
+                        "status": mem_status,
+                        "observations": len(mem_matches),
+                        "evidence_ids": [],
+                        "diagnostic_ref": mem_diagnostic_ref,
+                        "failure_category": None,
+                    })
+                    with Session(engine) as db_session:
+                        db_session.add(AuditEvent(
+                            actor=username,
+                            action="agentic.memory_search",
+                            outcome=mem_status,
+                            details_json=json.dumps({
+                                "conversation_id": conversation_id,
+                                "cluster_id": mem_cluster_id,
+                                "cluster_name": mem_cluster_name,
+                                "match_count": len(mem_matches),
+                                "diagnostic_ref": mem_diagnostic_ref,
+                            }, sort_keys=True),
+                        ))
+                        db_session.commit()
+                    continue
+
                 if tool_call.name in {
                     "discover_resources", "discover_inventory", "pod_health_summary",
                     "http_probe", "query_audit_events", "query_metrics", "pod_logs",
@@ -12379,8 +12639,37 @@ def create_app(
             selected_clusters = [
                 cluster_by_id[item_id] for item_id in selected_cluster_ids if item_id in cluster_by_id
             ]
+            profile, explicit_chat_model = _resolve_adhoc_model_profile(
+                db_session, model_override
+            )
             knowledge_context: list[dict[str, object]] = []
             seen_knowledge: set[tuple[str, str]] = set()
+            ask_embedding_model: str | None = None
+            ask_query_vector: list[float] | None = None
+            if not followup_action and selected_clusters and source_question:
+                ask_embedding_model, ask_embedder = _resolve_embedding_support(
+                    db_session,
+                    provider=provider,
+                    credentials=credentials,
+                    profile=profile,
+                )
+                if ask_embedding_model and ask_embedder is not None:
+                    try:
+                        backfill_missing_embeddings(
+                            db_session,
+                            embedder=ask_embedder,
+                            embedding_model=ask_embedding_model,
+                        )
+                        embedded = ask_embedder([source_question])
+                        if embedded:
+                            ask_query_vector = embedded[0]
+                    except Exception:
+                        LOGGER.warning(
+                            "podpilot.knowledge.ask_embedding_fallback conversation_id=%s",
+                            conversation_id,
+                        )
+                        ask_embedding_model = None
+                        ask_query_vector = None
             for selected_cluster in ([] if followup_action else selected_clusters):
                 cluster_tags = json.loads(selected_cluster.tags_json or "{}")
                 for result in search_knowledge(
@@ -12390,6 +12679,8 @@ def create_app(
                     cluster_tags=cluster_tags,
                     include_restricted=False,
                     limit=6,
+                    query_embedding=ask_query_vector,
+                    embedding_model=ask_embedding_model,
                 ):
                     key = (result.chunk_id, selected_cluster.id)
                     if key in seen_knowledge:
@@ -12402,6 +12693,8 @@ def create_app(
                         "content": result.content,
                         "source": result.source,
                         "rank": result.rank,
+                        "match_source": result.match_source,
+                        "similarity": result.similarity,
                         "applicable_cluster": {
                             "id": selected_cluster.id,
                             "name": selected_cluster.name,
@@ -12421,9 +12714,6 @@ def create_app(
                 # its accumulated summary are intentionally excluded from provider context.
                 history = []
                 context_summary = ""
-            profile, explicit_chat_model = _resolve_adhoc_model_profile(
-                db_session, model_override
-            )
             profile_status = str(profile.status) if profile is not None else None
             profile_snapshot = (
                 _profile_config(profile)
@@ -15847,6 +16137,20 @@ def create_app(
             ))
             selected = next((item for item in documents if item.id == edit_id), None)
             recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
+            active_profile = db_session.scalar(
+                select(ModelProfile).where(ModelProfile.is_active.is_(True))
+            )
+            active_embedding_model = (
+                active_profile.embedding_model
+                if active_profile is not None and active_profile.embedding_model
+                else None
+            )
+            improve_model_ready = bool(active_profile is not None and _profile_is_usable(active_profile))
+            improve_model_label = active_profile.provider_label if active_profile is not None else ""
+            vector_stats = knowledge_index_stats(
+                db_session,
+                active_embedding_model=active_embedding_model,
+            )
         response = templates.TemplateResponse(
             request=request,
             name="cluster_memory.html",
@@ -15854,6 +16158,9 @@ def create_app(
                 "user": user, "documents": documents, "selected": selected,
                 "clusters": [_cluster_summary(item) for item in clusters],
                 "recent_conversations": recent_conversations,
+                "vector_stats": vector_stats,
+                "improve_model_ready": improve_model_ready,
+                "improve_model_label": improve_model_label,
                 "selected_target_ids": (
                     json.loads(selected.target_cluster_ids_json or "[]") if selected else []
                 ),
@@ -15886,10 +16193,34 @@ def create_app(
             cluster = db_session.get(Cluster, cluster_id)
             if cluster is None:
                 raise HTTPException(status_code=404, detail="Cluster entry not found.")
+            search_embedding_model, search_embedder = _resolve_embedding_support(
+                db_session,
+                provider=provider,
+                credentials=credentials,
+            )
+            search_query_vec: list[float] | None = None
+            if search_embedding_model and search_embedder is not None:
+                try:
+                    backfilled = backfill_missing_embeddings(
+                        db_session,
+                        embedder=search_embedder,
+                        embedding_model=search_embedding_model,
+                    )
+                    if backfilled:
+                        db_session.commit()
+                    embedded = search_embedder([query])
+                    if embedded:
+                        search_query_vec = embedded[0]
+                except Exception:
+                    LOGGER.warning("podpilot.knowledge.preview_embedding_fallback")
+                    search_embedding_model = None
+                    search_query_vec = None
             results = search_knowledge(
                 db_session, query=query, cluster_id=cluster.id,
                 cluster_tags=json.loads(cluster.tags_json or "{}"),
                 namespace=bounded_namespace, include_restricted=user.role >= Role.READ_WRITE,
+                query_embedding=search_query_vec,
+                embedding_model=search_embedding_model,
             )
         return JSONResponse({
             "query": query, "cluster_id": cluster.id,
@@ -15985,7 +16316,27 @@ def create_app(
                 db_session.add(document)
                 action = "knowledge.create"
             db_session.flush()
-            index_document(db_session, document)
+            created_chunks = index_document(db_session, document)
+            embedded_chunks = 0
+            save_embedding_model, save_embedder = _resolve_embedding_support(
+                db_session,
+                provider=provider,
+                credentials=credentials,
+            )
+            if save_embedding_model and save_embedder is not None:
+                try:
+                    embedded_chunks = embed_document_chunks(
+                        db_session,
+                        document,
+                        embedder=save_embedder,
+                        embedding_model=save_embedding_model,
+                        chunks=created_chunks,
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "podpilot.knowledge.save_embedding_failed document_id=%s",
+                        document.id,
+                    )
             db_session.add(AuditEvent(
                 actor=user.username,
                 action=action,
@@ -15995,6 +16346,7 @@ def create_app(
                     "source_type": source_type,
                     "target_cluster_ids": target_cluster_ids,
                     "target_tag_keys": sorted(target_tags), "namespace": namespace,
+                    "embedded_chunks": embedded_chunks,
                 }, sort_keys=True),
             ))
             document_id = document.id
@@ -16003,6 +16355,98 @@ def create_app(
         return JSONResponse({
             "status": "saved", "document_id": document_id,
             "logical_id": logical_id, "version": version,
+            "embedded_chunks": embedded_chunks,
+        })
+
+    @app.post("/api/v1/knowledge/improve")
+    async def improve_knowledge_draft(
+        request: Request, user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if not _can_manage_configuration(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Improving cluster memory drafts requires configuration-administrator access.",
+            )
+        form = await _urlencoded(request)
+        raw_title = redact_text(form.get("title", "").strip())[:253]
+        raw_content = redact_text(form.get("content", "").strip())
+        if len(raw_content) < 10:
+            raise HTTPException(
+                status_code=422,
+                detail="Enter at least a short note (10+ characters) before requesting an AI improvement.",
+            )
+        if len(raw_content) > 12_000:
+            raise HTTPException(
+                status_code=422,
+                detail="Draft is too long to improve at once (maximum 12,000 characters).",
+            )
+        with Session(request.app.state.engine) as db_session:
+            active_profile = db_session.scalar(
+                select(ModelProfile).where(ModelProfile.is_active.is_(True))
+            )
+            if active_profile is None or not _profile_is_usable(active_profile):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Configure and test an active model in Model settings before using Improve draft.",
+                )
+            profile_snapshot = _profile_config(active_profile)
+            credential_key = active_profile.credential_key
+            provider_label = active_profile.provider_label
+        api_key = await run_in_threadpool(credentials.get, credential_key)
+        if not api_key:
+            raise HTTPException(
+                status_code=503,
+                detail="The active model credential is unavailable.",
+            )
+        improve_fn = getattr(provider, "improve_memory_draft", None)
+        if not callable(improve_fn):
+            raise HTTPException(
+                status_code=501,
+                detail="The configured model provider does not support draft improvement.",
+            )
+        try:
+            improved = await run_in_threadpool(
+                improve_fn,
+                profile_snapshot,
+                api_key,
+                {
+                    "current_title": raw_title,
+                    "draft_content": raw_content,
+                },
+            )
+        except ModelProviderError as exc:
+            with Session(request.app.state.engine) as db_session:
+                db_session.add(AuditEvent(
+                    actor=user.username,
+                    action="knowledge.improve_draft",
+                    outcome="error",
+                    details_json=json.dumps({"model": profile_snapshot.chat_model}, sort_keys=True),
+                ))
+                db_session.commit()
+            raise HTTPException(
+                status_code=502,
+                detail=redact_text(str(exc) or "Model request failed.")[:400],
+            ) from exc
+        improved_title = redact_text(improved.title.strip())[:253] or raw_title
+        improved_content = redact_text(improved.content.strip())[:12_000]
+        with Session(request.app.state.engine) as db_session:
+            db_session.add(AuditEvent(
+                actor=user.username,
+                action="knowledge.improve_draft",
+                outcome="ok",
+                details_json=json.dumps({
+                    "model": profile_snapshot.chat_model,
+                    "provider_label": provider_label,
+                }, sort_keys=True),
+            ))
+            db_session.commit()
+        return JSONResponse({
+            "status": "improved",
+            "title": improved_title,
+            "content": improved_content,
+            "model": profile_snapshot.chat_model,
+            "provider_label": provider_label,
         })
 
     @app.post("/api/v1/knowledge/{document_id}/status")
