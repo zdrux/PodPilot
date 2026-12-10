@@ -341,3 +341,412 @@ def test_improve_knowledge_draft_redacts_and_returns_structured_markdown(tmp_pat
         assert "## Symptoms" in body["content"]
         # Secret must be redacted BEFORE reaching the model provider
         assert "super-secret-token-123456" not in str(captured_contexts[0])
+
+
+def test_lexical_search_rejects_stopword_and_generic_platform_false_positives(tmp_path: Path):
+    engine = _make_memory_db(tmp_path)
+    with Session(engine) as db:
+        sm3_doc = _add_doc(
+            db,
+            title="Openshift Service Mesh 3 (OSSM 3 / OSSM3 / Sail Operator / Istio) Detection",
+            content=(
+                "## SM3 vs SM2 Namespace Membership (ServiceMeshMember is SM2 Only)\n\n"
+                "Clusters may run both Service Mesh 2 (SM2 / OSSM2) and Service Mesh 3 (SM3 / OSSM3) side by side. "
+                "Never use ServiceMeshMember or ServiceMeshMemberRoll (maistra.io) to determine SM3 membership — "
+                "those CRs belong strictly to SM2.\n\n"
+                "To check whether a namespace belongs to SM3 (Sail Operator / Istio):\n"
+                "1. Check Namespace labels: oc get ns <namespace> --show-labels\n"
+                "3. Verify live sidecar enrollment in the namespace: oc get pods -n <namespace>\n\n"
+                "## Detecting SM3 / OSSM3 vs SM2 on a Cluster\n\n"
+                "OpenShift Service Mesh 3 uses Sail Operator (sailoperator.io), NOT legacy SM2 / Maistra APIs. "
+                "Existing smcp / ServiceMeshMember objects only prove SM2."
+            ),
+        )
+        db.commit()
+
+        # Exact regression case: Prometheus retention question containing "only" and a PromQL metric name
+        retention_hits = search_knowledge(
+            db,
+            query=(
+                "we're only seeing metrics from 2days ago (Dec 9th); do you know why we don't have older metrics?\n"
+                'histogram_quantile(0.50, sum by (le, destination_service_name) '
+                '(rate(istio_request_duration_milliseconds_bucket{destination_service_namespace="tm-vault-pte"}[5m])))'
+            ),
+            cluster_id="cluster-a",
+        )
+        assert retention_hits == []
+
+        # Unrelated question sharing only generic Kubernetes words ("pod", "namespace")
+        unrelated_k8s_hits = search_knowledge(
+            db,
+            query="Why is my pod in namespace billing crashlooping?",
+            cluster_id="cluster-a",
+        )
+        assert unrelated_k8s_hits == []
+
+        # Relevant Service Mesh 3 / Istio / Sail queries must still match
+        for relevant_query in (
+            "How do I check if a namespace is enrolled in Service Mesh 3?",
+            "Why is istio sidecar not injecting into my namespace?",
+            "ServiceMeshMemberRoll",
+        ):
+            hits = search_knowledge(db, query=relevant_query, cluster_id="cluster-a")
+            assert hits, f"Expected hit for query: {relevant_query}"
+            assert {item.document_id for item in hits} == {sm3_doc.id}
+
+
+def test_separate_embedding_endpoint_url_validation_and_client():
+    from podpilot_api.model_provider import (
+        ModelProfileConfig,
+        OpenAIResponsesProvider,
+        validate_embedding_endpoint,
+    )
+
+    assert validate_embedding_endpoint("https://embed.example.test/v1", "system") == "system"
+    assert validate_embedding_endpoint("https://embed.example.test/v1", "plaintext") == "system"
+    assert validate_embedding_endpoint("https://embed.example.test/v1", "custom_ca") == "custom_ca"
+    assert validate_embedding_endpoint("http://bge-m3.ai-ops.svc:8080/v1", "system") == "plaintext"
+    assert validate_embedding_endpoint("http://bge-m3.ai-ops.svc.cluster.local:8080/v1", "system") == "plaintext"
+
+    with pytest.raises(ValueError):
+        validate_embedding_endpoint("http://embed.example.test/v1", "system")
+    with pytest.raises(ValueError):
+        validate_embedding_endpoint("https://user:pass@embed.example.test/v1", "system")
+
+    profile = ModelProfileConfig(
+        provider_label="Test",
+        base_url="https://chat.example.test/v1",
+        chat_model="chat-model",
+        embedding_model="bge-m3",
+        embedding_base_url="http://bge-m3.ai-ops.svc:8080/v1",
+        timeout_seconds=30.0,
+        max_output_tokens=1024,
+        tls_mode="system",
+    )
+    embed_client = OpenAIResponsesProvider._embedding_client(profile, "embed-token")
+    assert str(embed_client.base_url).rstrip("/") == "http://bge-m3.ai-ops.svc:8080/v1"
+    assert embed_client.api_key == "embed-token"
+
+
+def test_save_and_probe_model_profile_with_separate_embedding_url(tmp_path: Path):
+    import re
+    from fastapi.testclient import TestClient
+
+    from podpilot_api.auth import Role, StaticRoleResolver
+    from podpilot_api.main import _resolve_embedding_support, create_app
+    from podpilot_api.model_provider import CapabilityReport
+    from podpilot_api.models import ModelProfile
+    from podpilot_api.settings import Settings
+
+    db_path = tmp_path / "embed_url.db"
+    setup_engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(setup_engine)
+    ensure_knowledge_fts(setup_engine)
+    setup_engine.dispose()
+    settings = Settings(
+        data_dir=tmp_path,
+        database_url=f"sqlite:///{db_path}",
+        auth_mode="proxy",
+        role_investigator_groups=[],
+        role_read_write_groups=[],
+        role_breakglass_groups=[],
+    )
+
+    class MemoryCreds:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+
+        def get(self, key: str) -> str | None:
+            return self.store.get(key)
+
+        def set(self, token: str, key: str) -> None:
+            self.store[key] = token
+
+        def delete(self, key: str) -> None:
+            self.store.pop(key, None)
+
+    probe_calls: list[dict[str, object]] = []
+    embed_calls: list[dict[str, object]] = []
+
+    class FakeProvider:
+        def probe(self, profile, api_key, *, embedding_api_key=None):
+            probe_calls.append({
+                "base_url": profile.base_url,
+                "embedding_base_url": profile.embedding_base_url,
+                "api_key": api_key,
+                "embedding_api_key": embedding_api_key,
+            })
+            return CapabilityReport(
+                reachable=True,
+                tls_valid=True,
+                authenticated=True,
+                model_available=True,
+                streaming=True,
+                tool_calls=True,
+                structured_output=True,
+                ask_schemas=True,
+                embeddings=True,
+            )
+
+        def embed_texts(self, profile, api_key, texts):
+            embed_calls.append({
+                "embedding_base_url": profile.embedding_base_url,
+                "embedding_model": profile.embedding_model,
+                "api_key": api_key,
+                "texts": list(texts),
+            })
+            return [[1.0, 0.0] for _ in texts]
+
+    creds = MemoryCreds()
+    fake_provider = FakeProvider()
+    app = create_app(
+        settings=settings,
+        role_resolver=StaticRoleResolver({"ada": Role.BREAKGLASS}),
+        model_provider=fake_provider,
+        credential_store=creds,
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        page = client.get("/settings/model", headers={"x-forwarded-user": "ada"})
+        assert page.status_code == 200
+        assert 'name="embedding_base_url"' in page.text
+        assert 'name="embedding_api_token"' in page.text
+        csrf = re.search(r'name="podpilot-csrf" content="([^"]+)"', page.text).group(1)
+        headers = {"x-forwarded-user": "ada", "x-podpilot-csrf": csrf}
+
+        # Reject embedding_base_url without embedding_model
+        bad_missing_model = client.post(
+            "/api/v1/model-profile",
+            headers=headers,
+            data={
+                "provider_label": "Primary",
+                "base_url": "https://chat.example.test/v1",
+                "chat_model": "gpt-chat",
+                "embedding_base_url": "https://embed.example.test/v1",
+                "api_token": "chat-secret-token-1234",
+                "api_type": "chat-completions",
+                "tls_mode": "system",
+            },
+        )
+        assert bad_missing_model.status_code == 422
+
+        # Reject external plaintext http:// embedding URL
+        bad_http = client.post(
+            "/api/v1/model-profile",
+            headers=headers,
+            data={
+                "provider_label": "Primary",
+                "base_url": "https://chat.example.test/v1",
+                "chat_model": "gpt-chat",
+                "embedding_model": "bge-m3",
+                "embedding_base_url": "http://embed.example.test/v1",
+                "api_token": "chat-secret-token-1234",
+                "api_type": "chat-completions",
+                "tls_mode": "system",
+            },
+        )
+        assert bad_http.status_code == 422
+
+        # Save valid separate HTTPS embeddings URL + separate embedding token
+        saved = client.post(
+            "/api/v1/model-profile",
+            headers=headers,
+            data={
+                "provider_label": "Primary",
+                "base_url": "https://chat.example.test/v1",
+                "chat_model": "gpt-chat",
+                "embedding_model": "bge-m3",
+                "embedding_base_url": "https://embed.example.test/v1/",
+                "api_token": "chat-secret-token-1234",
+                "embedding_api_token": "embed-secret-token-5678",
+                "api_type": "chat-completions",
+                "tls_mode": "system",
+            },
+        )
+        assert saved.status_code == 200
+        profile_id = saved.json()["profile_id"]
+
+        # Model settings page shows saved embedding URL and never leaks the token
+        refreshed = client.get(f"/settings/model?edit={profile_id}", headers={"x-forwarded-user": "ada"})
+        assert refreshed.status_code == 200
+        assert "https://embed.example.test/v1" in refreshed.text
+        assert "clear_embedding_api_token" in refreshed.text
+        assert "embed-secret-token-5678" not in refreshed.text
+
+        # Probe passes both chat key and separate embedding key
+        probed = client.post(f"/api/v1/model-profiles/{profile_id}/probe", headers=headers)
+        assert probed.status_code == 200
+        assert probe_calls[-1]["embedding_base_url"] == "https://embed.example.test/v1"
+        assert probe_calls[-1]["api_key"] == "chat-secret-token-1234"
+        assert probe_calls[-1]["embedding_api_key"] == "embed-secret-token-5678"
+
+        # _resolve_embedding_support uses the separate embedding key and URL
+        with Session(app.state.engine) as db:
+            emb_model, embedder = _resolve_embedding_support(
+                db, provider=fake_provider, credentials=creds
+            )
+            assert emb_model == "bge-m3"
+            assert embedder is not None
+            embedder(["hello world"])
+            assert embed_calls[-1]["embedding_base_url"] == "https://embed.example.test/v1"
+            assert embed_calls[-1]["api_key"] == "embed-secret-token-5678"
+
+        # Clearing the separate embedding token falls back to the primary API token
+        cleared = client.post(
+            "/api/v1/model-profile",
+            headers=headers,
+            data={
+                "profile_id": str(profile_id),
+                "provider_label": "Primary",
+                "base_url": "https://chat.example.test/v1",
+                "chat_model": "gpt-chat",
+                "embedding_model": "bge-m3",
+                "embedding_base_url": "http://bge-m3.ai-ops.svc:8080/v1",
+                "clear_embedding_api_token": "true",
+                "api_type": "chat-completions",
+                "tls_mode": "system",
+            },
+        )
+        assert cleared.status_code == 200
+        probed_after_clear = client.post(f"/api/v1/model-profiles/{profile_id}/probe", headers=headers)
+        assert probed_after_clear.status_code == 200
+        assert probe_calls[-1]["embedding_base_url"] == "http://bge-m3.ai-ops.svc:8080/v1"
+        assert probe_calls[-1]["embedding_api_key"] is None
+
+        with Session(app.state.engine) as db:
+            row = db.get(ModelProfile, profile_id)
+            assert row is not None
+            assert row.embedding_credential_key is None
+            emb_model, embedder = _resolve_embedding_support(
+                db, provider=fake_provider, credentials=creds
+            )
+            assert embedder is not None
+            embedder(["fallback token test"])
+            assert embed_calls[-1]["api_key"] == "chat-secret-token-1234"
+
+
+def test_migration_0032_embedding_endpoint_url_roundtrip(tmp_path: Path, monkeypatch):
+    from podpilot_api.settings import get_settings
+
+    db_path = tmp_path / "alembic_0032.db"
+    db_url = f"sqlite:///{db_path}"
+    monkeypatch.setenv("PODPILOT_DATABASE_URL", db_url)
+    get_settings.cache_clear()
+    try:
+        cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        cfg.set_main_option("sqlalchemy.url", db_url)
+        command.upgrade(cfg, "0032_embedding_endpoint_url")
+
+        engine = create_engine(db_url)
+        cols = {col["name"] for col in inspect(engine).get_columns("model_profiles")}
+        assert "embedding_base_url" in cols
+        assert "embedding_credential_key" in cols
+
+        command.downgrade(cfg, "0031_knowledge_embeddings")
+        cols_after_down = {col["name"] for col in inspect(engine).get_columns("model_profiles")}
+        assert "embedding_base_url" not in cols_after_down
+        assert "embedding_credential_key" not in cols_after_down
+
+        command.upgrade(cfg, "head")
+        cols_after_up = {col["name"] for col in inspect(engine).get_columns("model_profiles")}
+        assert "embedding_base_url" in cols_after_up
+        assert "embedding_credential_key" in cols_after_up
+        engine.dispose()
+    finally:
+        get_settings.cache_clear()
+
+
+def test_delete_knowledge_entry_removes_document_chunks_embeddings_and_fts(tmp_path: Path):
+    import re
+    from fastapi.testclient import TestClient
+
+    from podpilot_api.auth import Role, StaticRoleResolver
+    from podpilot_api.main import create_app
+    from podpilot_api.models import AuditEvent, KnowledgeChunk, KnowledgeChunkEmbedding, KnowledgeDocument
+    from podpilot_api.settings import Settings
+
+    db_path = tmp_path / "delete_memory.db"
+    setup_engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(setup_engine)
+    ensure_knowledge_fts(setup_engine)
+    setup_engine.dispose()
+    settings = Settings(
+        data_dir=tmp_path,
+        database_url=f"sqlite:///{db_path}",
+        auth_mode="proxy",
+        role_investigator_groups=[],
+        role_read_write_groups=[],
+        role_breakglass_groups=[],
+    )
+    app = create_app(
+        settings=settings,
+        role_resolver=StaticRoleResolver({"ada": Role.BREAKGLASS, "grace": Role.INVESTIGATOR}),
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        page = client.get("/memory", headers={"x-forwarded-user": "ada"})
+        assert page.status_code == 200
+        csrf = re.search(r'name="podpilot-csrf" content="([^"]+)"', page.text).group(1)
+        admin_headers = {"x-forwarded-user": "ada", "x-podpilot-csrf": csrf}
+
+        created = client.post(
+            "/api/v1/knowledge",
+            headers=admin_headers,
+            data={
+                "title": "Obsolete Service Mesh CRD note",
+                "content": "Temporary draft note to be deleted.",
+                "source_type": "cluster_fact",
+            },
+        )
+        assert created.status_code == 200
+        doc_id = created.json()["document_id"]
+
+        # Seed a vector embedding row for this chunk to confirm delete cleans it up too
+        with Session(app.state.engine) as db:
+            doc = db.get(KnowledgeDocument, doc_id)
+            assert doc is not None
+            embed_document_chunks(
+                db, doc, embedder=lambda texts: [[1.0, 0.0] for _ in texts], embedding_model="embed-v1"
+            )
+            db.commit()
+
+        # Disable the entry first (common case: deleting disabled entries)
+        disabled = client.post(
+            f"/api/v1/knowledge/{doc_id}/status",
+            headers=admin_headers,
+            data={"enabled": "false"},
+        )
+        assert disabled.status_code == 200
+
+        edit_page = client.get(f"/memory?edit={doc_id}", headers={"x-forwarded-user": "ada"})
+        assert edit_page.status_code == 200
+        assert f'data-delete-url="/api/v1/knowledge/{doc_id}/delete"' in edit_page.text
+
+        # Non-admin cannot delete
+        forbidden = client.post(
+            f"/api/v1/knowledge/{doc_id}/delete",
+            headers={"x-forwarded-user": "grace", "x-podpilot-csrf": csrf},
+        )
+        assert forbidden.status_code == 403
+
+        # Admin deletes the disabled entry
+        deleted = client.post(f"/api/v1/knowledge/{doc_id}/delete", headers=admin_headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["status"] == "deleted"
+        assert deleted.json()["deleted_versions"] == 1
+
+        # Second delete returns 404
+        missing = client.post(f"/api/v1/knowledge/{doc_id}/delete", headers=admin_headers)
+        assert missing.status_code == 404
+
+        # Verify DB, chunks, embeddings, FTS5, and audit log
+        with Session(app.state.engine) as db:
+            assert list(db.scalars(select(KnowledgeDocument))) == []
+            assert list(db.scalars(select(KnowledgeChunk))) == []
+            assert list(db.scalars(select(KnowledgeChunkEmbedding))) == []
+            assert search_knowledge(db, query="Obsolete Service Mesh CRD", cluster_id="system") == []
+            audit = db.scalars(
+                select(AuditEvent).where(AuditEvent.action == "knowledge.delete")
+            ).one()
+            assert audit.outcome == "deleted"
+
+        after_page = client.get("/memory", headers={"x-forwarded-user": "ada"})
+        assert "Obsolete Service Mesh CRD note" not in after_page.text

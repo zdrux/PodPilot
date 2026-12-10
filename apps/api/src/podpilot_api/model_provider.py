@@ -94,6 +94,24 @@ def validate_model_endpoint(
         )
 
 
+def validate_embedding_endpoint(
+    embedding_base_url: str,
+    profile_tls_mode: str,
+) -> Literal["system", "custom_ca", "insecure", "plaintext"]:
+    """Validate an optional separate embeddings endpoint URL and return its effective TLS mode."""
+    parsed = urlparse(embedding_base_url)
+    if parsed.scheme == "http":
+        validate_model_endpoint(embedding_base_url, "plaintext")
+        return "plaintext"
+    effective_tls: Literal["system", "custom_ca", "insecure", "plaintext"] = (
+        profile_tls_mode
+        if profile_tls_mode in {"system", "custom_ca", "insecure"}
+        else "system"
+    )
+    validate_model_endpoint(embedding_base_url, effective_tls)
+    return effective_tls
+
+
 @dataclass(frozen=True)
 class ModelProfileConfig:
     provider_label: str
@@ -105,6 +123,7 @@ class ModelProfileConfig:
     api_type: Literal["responses", "chat-completions"] = "responses"
     tls_mode: Literal["system", "custom_ca", "insecure", "plaintext"] = "system"
     custom_ca_pem: str | None = None
+    embedding_base_url: str | None = None
     max_input_tokens: int = 128_000
     context_window_tokens: int = 64_000
     protocol_reserve_tokens: int = 2048
@@ -2103,6 +2122,22 @@ class OpenAIResponsesProvider:
         except (OSError, ssl.SSLError, ValueError) as exc:
             raise ModelProviderError("The model endpoint TLS configuration is invalid.") from exc
 
+    @staticmethod
+    def _embedding_client(profile: ModelProfileConfig, api_key: str) -> OpenAI:
+        target_url = (profile.embedding_base_url or "").strip().rstrip("/")
+        if not target_url:
+            return OpenAIResponsesProvider._client(profile, api_key)
+        try:
+            effective_tls = validate_embedding_endpoint(target_url, profile.tls_mode)
+        except ValueError as exc:
+            raise ModelProviderError(str(exc)) from exc
+        embedding_profile = replace(
+            profile,
+            base_url=target_url,
+            tls_mode=effective_tls,
+        )
+        return OpenAIResponsesProvider._client(embedding_profile, api_key)
+
     def list_models(self, profile: ModelProfileConfig, api_key: str) -> list[str]:
         """List model IDs advertised by an OpenAI-compatible GET /models endpoint."""
         bounded_profile = replace(
@@ -2135,7 +2170,13 @@ class OpenAIResponsesProvider:
                 break
         return sorted(ids, key=str.casefold)
 
-    def probe(self, profile: ModelProfileConfig, api_key: str) -> CapabilityReport:
+    def probe(
+        self,
+        profile: ModelProfileConfig,
+        api_key: str,
+        *,
+        embedding_api_key: str | None = None,
+    ) -> CapabilityReport:
         client = self._client(profile, api_key)
         reached = tls = authenticated = model = False
         streaming = tools = structured = False
@@ -2194,8 +2235,13 @@ class OpenAIResponsesProvider:
             tools = any(getattr(item, "type", "") == "function_call" for item in tool_response.output)
 
             if profile.embedding_model:
+                embedding_client = (
+                    self._embedding_client(profile, embedding_api_key or api_key)
+                    if profile.embedding_base_url or embedding_api_key
+                    else client
+                )
                 with _model_request_context("capability.embeddings"):
-                    embedding = client.embeddings.create(
+                    embedding = embedding_client.embeddings.create(
                         model=profile.embedding_model,
                         input="PodPilot capability probe",
                     )
@@ -2231,7 +2277,7 @@ class OpenAIResponsesProvider:
             raise ModelProviderError("Embedding input texts must be non-empty.")
         try:
             with _model_request_context("knowledge.embeddings"):
-                response = self._client(profile, api_key).embeddings.create(
+                response = self._embedding_client(profile, api_key).embeddings.create(
                     model=profile.embedding_model,
                     input=bounded_texts,
                 )
@@ -3359,7 +3405,13 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
             "tool or coordinate fields."
         )
 
-    def probe(self, profile: ModelProfileConfig, api_key: str) -> CapabilityReport:
+    def probe(
+        self,
+        profile: ModelProfileConfig,
+        api_key: str,
+        *,
+        embedding_api_key: str | None = None,
+    ) -> CapabilityReport:
         probe = self._parse(
             profile, api_key, schema=ModelInterpretation,
             instructions="Return only the requested JSON object.",
@@ -3407,8 +3459,13 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
         embeddings: bool | None = None
         if profile.embedding_model:
             try:
+                embedding_client = (
+                    self._embedding_client(profile, embedding_api_key or api_key)
+                    if profile.embedding_base_url or embedding_api_key
+                    else client
+                )
                 with _model_request_context("capability.embeddings"):
-                    embedding = client.embeddings.create(
+                    embedding = embedding_client.embeddings.create(
                         model=profile.embedding_model,
                         input="PodPilot capability probe",
                     )
@@ -3598,8 +3655,11 @@ class OpenAIProviderRouter:
     def _provider(self, profile: ModelProfileConfig) -> ModelProvider:
         return self.chat_completions if profile.api_type == "chat-completions" else self.responses
 
-    def probe(self, profile, api_key):
-        return self._provider(profile).probe(profile, api_key)
+    def probe(self, profile, api_key, *, embedding_api_key: str | None = None):
+        target = self._provider(profile)
+        if embedding_api_key is not None:
+            return target.probe(profile, api_key, embedding_api_key=embedding_api_key)
+        return target.probe(profile, api_key)
 
     def interpret(self, profile, api_key, evidence):
         return self._provider(profile).interpret(profile, api_key, evidence)

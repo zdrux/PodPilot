@@ -114,6 +114,22 @@
 
             <div class="field-row">
               <label>
+                <span class="model-field-label">Embedding base URL <span class="field-optional">(optional)</span></span>
+                <input name="embedding_base_url" type="url" maxlength="2048" value="{{ profile.embedding_base_url if profile else '' }}" placeholder="Leave blank to use API base URL" {% if not user.can_manage_configuration %}disabled{% endif %}>
+                <small>Separate OpenAI-compatible <code>/v1</code> URL when embeddings are hosted apart from chat. Plain HTTP is accepted for in-cluster <code>.svc</code> endpoints.</small>
+              </label>
+              <label>
+                <span class="model-field-label">Embedding API token <span class="field-optional">(optional)</span></span>
+                <input name="embedding_api_token" type="password" autocomplete="new-password" placeholder="{% if embedding_token_configured %}Leave blank to keep saved embedding token{% else %}Leave blank to reuse API token{% endif %}" {% if not user.can_manage_configuration %}disabled{% endif %}>
+                <small>{% if embedding_token_configured %}Separate embedding token configured in <code>ai-ops/podpilot-model-credentials</code>.{% else %}Optional separate bearer token for the embedding endpoint; falls back to the primary API token.{% endif %}</small>
+                {% if embedding_token_configured and user.can_manage_configuration %}
+                <span class="checkbox-inline"><input type="checkbox" name="clear_embedding_api_token" value="true"> Clear separate embedding token (use primary API token)</span>
+                {% endif %}
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label>
                 API token
                 <input name="api_token" type="password" autocomplete="new-password" placeholder="{% if token_configured %}Leave blank to keep saved token{% else %}Required for first save{% endif %}" {% if not user.can_manage_configuration %}disabled{% endif %}>
                 <small>{% if token_configured %}Token configured in <code>ai-ops/podpilot-model-credentials</code>; enter a value only to replace it.{% else %}Stored in <code>ai-ops/podpilot-model-credentials</code>; never returned to the browser.{% endif %}</small>

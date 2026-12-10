@@ -83,7 +83,7 @@
         <small id="knowledge-tag-matches" class="tag-match-preview" data-knowledge-tag-matches aria-live="polite"></small>
       </label>
       <label>Namespace scope<input name="namespace" maxlength="253" value="{{ selected.namespace if selected and selected.namespace else '' }}" placeholder="Optional (leave blank for all chats)"></label>
-      <div class="form-actions"><button class="button primary" type="submit">{% if selected %}Save changes{% else %}Save memory{% endif %}</button>{% if selected %}<button class="button secondary knowledge-status" type="button" data-status-url="/api/v1/knowledge/{{ selected.id }}/status" data-enabled="{{ 'false' if selected.is_enabled else 'true' }}">{{ 'Disable' if selected.is_enabled else 'Enable' }}</button>{% endif %}</div>
+      <div class="form-actions"><button class="button primary" type="submit">{% if selected %}Save changes{% else %}Save memory{% endif %}</button>{% if selected %}<button class="button secondary knowledge-status" type="button" data-status-url="/api/v1/knowledge/{{ selected.id }}/status" data-enabled="{{ 'false' if selected.is_enabled else 'true' }}">{{ 'Disable' if selected.is_enabled else 'Enable' }}</button><button class="button danger knowledge-delete" type="button" data-delete-url="/api/v1/knowledge/{{ selected.id }}/delete" data-confirm="Permanently delete this memory entry and remove it from the search index?">Delete</button>{% endif %}</div>
     </form>
   </section>
 </div>

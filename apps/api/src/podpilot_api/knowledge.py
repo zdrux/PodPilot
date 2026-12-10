@@ -17,6 +17,49 @@ from podpilot_api.models import KnowledgeChunk, KnowledgeChunkEmbedding, Knowled
 
 _HEADING = re.compile(r"^#{1,6}\s+(.+?)\s*$")
 _TERMS = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{1,63}")
+_WORD_TOKENS = re.compile(r"[a-z0-9]+")
+_TERM_SEPARATORS = re.compile(r"[_.:/-]+")
+
+_STOPWORDS: frozenset[str] = frozenset({
+    "about", "above", "across", "after", "again", "against", "ago", "all",
+    "almost", "along", "already", "also", "although", "always", "am", "among",
+    "an", "and", "another", "any", "are", "aren", "around", "as", "at",
+    "back", "be", "because", "been", "before", "being", "below", "between",
+    "both", "but", "by", "can", "cannot", "could", "couldn", "day", "days",
+    "did", "didn", "do", "does", "doesn", "doing", "don", "done", "down",
+    "during", "each", "either", "else", "enough", "etc", "even", "ever",
+    "every", "few", "find", "first", "for", "from", "further", "get", "gets",
+    "getting", "go", "going", "got", "had", "hadn", "has", "hasn", "have",
+    "haven", "having", "he", "help", "her", "here", "hers", "hey", "hi",
+    "him", "his", "how", "however", "if", "in", "instead", "into", "is",
+    "isn", "it", "its", "just", "know", "last", "latest", "let", "like",
+    "ll", "look", "looking", "made", "make", "makes", "making", "many", "may",
+    "me", "might", "more", "most", "much", "must", "my", "need", "needs",
+    "neither", "never", "new", "newer", "next", "no", "nor", "not", "now",
+    "of", "off", "ok", "old", "older", "on", "once", "one", "only", "onto",
+    "or", "other", "our", "out", "over", "own", "per", "please", "re",
+    "really", "recent", "same", "saw", "see", "seeing", "seen", "sees",
+    "shall", "she", "should", "shouldn", "show", "since", "so", "some",
+    "still", "such", "tell", "than", "thanks", "that", "the", "their", "them",
+    "then", "there", "these", "they", "this", "those", "though", "through",
+    "to", "today", "too", "try", "trying", "two", "under", "unless", "until",
+    "up", "us", "use", "used", "uses", "using", "ve", "very", "via", "want",
+    "was", "wasn", "way", "we", "well", "were", "weren", "what", "when",
+    "where", "whether", "which", "while", "who", "whom", "whose", "why",
+    "will", "with", "within", "without", "won", "would", "wouldn", "yes",
+    "yesterday", "yet", "you", "your", "yours",
+})
+
+_GENERIC_PLATFORM_TERMS: frozenset[str] = frozenset({
+    "check", "cluster", "clusters", "config", "container", "containers",
+    "deployment", "deployments", "error", "errors", "fail", "failed",
+    "failing", "failure", "get", "issue", "issues", "k8s", "kubectl",
+    "kubernetes", "label", "labels", "mode", "name", "names", "namespace",
+    "namespaces", "node", "nodes", "object", "objects", "oc", "ocp",
+    "openshift", "pod", "pods", "problem", "project", "projects", "resource",
+    "resources", "run", "service", "services", "spec", "status", "value",
+    "values", "verify", "work", "working",
+})
 
 DEFAULT_VECTOR_MIN_SIMILARITY = 0.42
 DEFAULT_RRF_K = 60
@@ -321,17 +364,80 @@ def remove_document_from_index(db_session: Session, document_id: str) -> None:
     """), {"document_id": document_id})
 
 
-def _fts_query(query: str) -> str | None:
+def _fts_terms(query: str, *, max_terms: int = 24) -> list[str]:
     terms: list[str] = []
     for match in _TERMS.finditer(query):
-        term = match.group(0).lower()
+        term = match.group(0).lower().strip("._:/-")
+        if len(term) < 2 or term in _STOPWORDS:
+            continue
         if term not in terms:
             terms.append(term)
-        if len(terms) == 16:
+        if len(terms) == max_terms:
             break
+    return terms
+
+
+def _fts_query(query: str) -> str | None:
+    terms = _fts_terms(query)
     if not terms:
         return None
     return " OR ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in terms)
+
+
+def _term_matches_text(term: str, normalized_text: str, words: set[str]) -> bool:
+    if _TERM_SEPARATORS.search(term):
+        phrase = " ".join(part for part in _TERM_SEPARATORS.split(term) if part)
+        return bool(phrase) and f" {phrase} " in normalized_text
+    if term in words:
+        return True
+    singular = term[:-1] if len(term) > 3 and term.endswith("s") else term
+    if singular != term and singular in words:
+        return True
+    if len(term) >= 4:
+        for word in words:
+            if len(word) < 4:
+                continue
+            if abs(len(word) - len(term)) <= 3 and (word.startswith(term) or term.startswith(word)):
+                return True
+            if len(term) >= 6 and len(word) >= 6 and word[:6] == term[:6]:
+                return True
+    return False
+
+
+def _lexical_hit_is_relevant(item: KnowledgeSearchResult, query_terms: Sequence[str]) -> bool:
+    """Reject weak FTS5 OR hits caused by a single generic word in a longer prompt."""
+    if not query_terms:
+        return False
+    title_heading = f"{item.title} {item.heading or ''}".lower()
+    full_text = f"{title_heading} {item.content}".lower()
+    title_words = set(_WORD_TOKENS.findall(title_heading))
+    full_words = set(_WORD_TOKENS.findall(full_text))
+    normalized_title = f" {' '.join(_WORD_TOKENS.findall(title_heading))} "
+    normalized_full = f" {' '.join(_WORD_TOKENS.findall(full_text))} "
+
+    matched_terms = [
+        term for term in query_terms
+        if _term_matches_text(term, normalized_full, full_words)
+    ]
+    if not matched_terms:
+        return False
+    if len(query_terms) == 1:
+        return True
+
+    specific_query_terms = [term for term in query_terms if term not in _GENERIC_PLATFORM_TERMS]
+    if not specific_query_terms:
+        return len(matched_terms) >= 2
+
+    matched_specific = [term for term in matched_terms if term not in _GENERIC_PLATFORM_TERMS]
+    if not matched_specific:
+        return False
+    if len(specific_query_terms) >= 3 and len(matched_terms) < 2:
+        matched_title_specific = any(
+            _term_matches_text(term, normalized_title, title_words)
+            for term in matched_specific
+        )
+        return matched_title_specific
+    return True
 
 
 def _row_to_result(
@@ -387,7 +493,12 @@ def search_knowledge(
 ) -> list[KnowledgeSearchResult]:
     bounded_limit = max(1, min(limit, 20))
     candidate_limit = max(20, bounded_limit * 10)
-    match_query = _fts_query(query)
+    query_terms = _fts_terms(query)
+    match_query = (
+        " OR ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in query_terms)
+        if query_terms
+        else None
+    )
     normalized_query_vec = (
         _normalize_query_vector(query_embedding)
         if query_embedding is not None and embedding_model
@@ -439,7 +550,7 @@ def search_knowledge(
                 similarity=None,
                 match_source="lexical",
             )
-            if item is not None:
+            if item is not None and _lexical_hit_is_relevant(item, query_terms):
                 lexical_results.append(item)
                 if len(lexical_results) >= candidate_limit:
                     break

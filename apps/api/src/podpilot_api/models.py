@@ -65,6 +65,8 @@ class ModelProfile(Base):
     vision_hint: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
     embedding_model: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    embedding_base_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    embedding_credential_key: Mapped[str | None] = mapped_column(String(253), nullable=True)
     timeout_seconds: Mapped[float] = mapped_column(Float, nullable=False)
     max_retries: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     max_output_tokens: Mapped[int] = mapped_column(Integer, nullable=False)

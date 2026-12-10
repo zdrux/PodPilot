@@ -575,6 +575,25 @@ window.PodPilotPage.register("app.js", (page) => {
       }
     });
   });
+  document.querySelectorAll(".knowledge-delete").forEach((button) => {
+    button.addEventListener("click", async () => {
+      if (!button.dataset.deleteUrl) return;
+      const promptText = button.dataset.confirm || "Permanently delete this memory entry?";
+      if (!window.confirm(promptText)) return;
+      button.disabled = true;
+      try {
+        await sendSettingsRequest(button.dataset.deleteUrl, new URLSearchParams());
+        window.sessionStorage.setItem("podpilot-action-notice", JSON.stringify({
+          tone: "success",
+          message: "Memory entry deleted.",
+        }));
+        window.location.assign("/memory");
+      } catch (error) {
+        if (toast) { toast.textContent = error.message; toast.hidden = false; }
+        button.disabled = false;
+      }
+    });
+  });
 
   const clusterSettingsForm = document.querySelector("#cluster-settings-form");
   if (clusterSettingsForm?.dataset.saveUrl) {

@@ -432,10 +432,15 @@ Aggregate application-log rankings similarly discover the conventional
 Cluster memory stores curated Markdown or text as immutable
 versions in SQLite, indexes heading-aware bounded chunks with FTS5, and optionally stores
 L2-normalized float32 chunk embeddings in `knowledge_chunk_embeddings` when the active model
-profile configures an `embedding_model`. Configuration administrators
-create, revise, enable, and disable entries; Investigators can preview retrieval.
+profile configures an `embedding_model` (either on the chat endpoint or on a separately
+hosted `embedding_base_url` with an optional separate bearer token in
+`podpilot-model-credentials`). Configuration administrators
+create, revise, enable, disable, and delete entries; Investigators can preview retrieval.
 Normal code filters candidates by current version, enabled and reviewed state,
 expiry, optional namespace, sensitivity, and target eligibility before ranking.
+Lexical FTS5 retrieval strips common stopwords and applies specificity/term-overlap gating
+so unrelated questions sharing only conversational words or generic Kubernetes terms do not
+inject irrelevant notes.
 When embeddings are available, retrieval runs hybrid FTS5 BM25 + cosine similarity (with a
 minimum similarity threshold so unrelated queries add zero chunks) merged via Reciprocal Rank
 Fusion, and cleanly falls back to FTS5 otherwise.

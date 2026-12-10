@@ -81,6 +81,7 @@ from podpilot_api.model_provider import (
     strip_leaked_finish_payload,
     strip_reasoning_tokens,
     summarize_model_diagnostics,
+    validate_embedding_endpoint,
     validate_model_endpoint,
 )
 from podpilot_api.models import (
@@ -622,6 +623,7 @@ def _profile_config(profile: ModelProfile) -> ModelProfileConfig:
         base_url=profile.base_url,
         chat_model=profile.chat_model,
         embedding_model=profile.embedding_model,
+        embedding_base_url=profile.embedding_base_url,
         timeout_seconds=profile.timeout_seconds,
         max_output_tokens=profile.max_output_tokens,
         api_type=profile.api_type,
@@ -767,6 +769,17 @@ def _model_profile_picker_item(profile: ModelProfile) -> dict[str, object]:
     }
 
 
+def _resolve_embedding_api_key(
+    credentials: ModelCredentialStore,
+    profile: ModelProfile,
+) -> str | None:
+    if profile.embedding_credential_key:
+        separate_key = credentials.get(profile.embedding_credential_key)
+        if separate_key:
+            return separate_key
+    return credentials.get(profile.credential_key)
+
+
 def _resolve_embedding_support(
     db_session: Session,
     *,
@@ -787,7 +800,7 @@ def _resolve_embedding_support(
     snapshot = _profile_config(active_profile)
     if not snapshot.embedding_model:
         return None, None
-    api_key = credentials.get(active_profile.credential_key)
+    api_key = _resolve_embedding_api_key(credentials, active_profile)
     if not api_key:
         return None, None
     return (
@@ -11165,6 +11178,7 @@ def create_app(
         earlier_context_summary: str,
         profile: ModelProfileConfig,
         api_key: str,
+        embedding_api_key: str | None = None,
         include_raw_response: bool,
         progress: ProgressReporter | None,
         enrichment_evidence: list[dict[str, object]] | None = None,
@@ -11857,10 +11871,11 @@ def create_app(
                         query_vec: list[float] | None = None
                         active_embedding_model: str | None = None
                         embed_fn = getattr(provider, "embed_texts", None)
+                        effective_embed_key = embedding_api_key or api_key
                         if profile.embedding_model and callable(embed_fn):
                             try:
                                 embedded = await run_in_threadpool(
-                                    embed_fn, profile, api_key, [mem_query],
+                                    embed_fn, profile, effective_embed_key, [mem_query],
                                 )
                                 if embedded:
                                     query_vec = embedded[0]
@@ -11883,7 +11898,7 @@ def create_app(
                                     backfilled = await run_in_threadpool(
                                         lambda: backfill_missing_embeddings(
                                             db_session,
-                                            embedder=lambda batch: embed_fn(profile, api_key, batch),
+                                            embedder=lambda batch: embed_fn(profile, effective_embed_key, batch),
                                             embedding_model=active_embedding_model,
                                         )
                                     )
@@ -12733,6 +12748,9 @@ def create_app(
                 )
             profile_id = profile.id if profile_snapshot else None
             credential_key = profile.credential_key if profile_snapshot else None
+            embedding_credential_key = (
+                profile.embedding_credential_key if profile_snapshot else None
+            )
             db_session.commit()
 
         activity: list[dict[str, object]] = []
@@ -12763,6 +12781,11 @@ def create_app(
                 api_key = await run_in_threadpool(credentials.get, credential_key)
                 if not api_key:
                     raise ModelProviderError("The configured model token is unavailable.")
+                embedding_api_key = (
+                    await run_in_threadpool(credentials.get, embedding_credential_key)
+                    if embedding_credential_key
+                    else None
+                )
                 if profile_snapshot is not None:
                     read_only_agent = conversation.execution_mode == "read_only"
                     enrichment_evidence: list[dict[str, object]] = []
@@ -12890,6 +12913,7 @@ def create_app(
                         earlier_context_summary=context_summary,
                         profile=profile_snapshot,
                         api_key=api_key,
+                        embedding_api_key=embedding_api_key,
                         include_raw_response=include_raw_response,
                         progress=progress,
                         enrichment_evidence=enrichment_evidence,
@@ -15675,7 +15699,9 @@ def create_app(
                     "id": row.id,
                     "provider_label": row.provider_label,
                     "base_url": row.base_url, "chat_model": row.chat_model,
-                    "embedding_model": row.embedding_model or "", "api_type": row.api_type,
+                    "embedding_model": row.embedding_model or "",
+                    "embedding_base_url": row.embedding_base_url or "",
+                    "api_type": row.api_type,
                     "tls_mode": row.tls_mode, "custom_ca_pem": row.custom_ca_pem or "",
                     "context_window_tokens": row.context_window_tokens,
                     "protocol_reserve_tokens": row.protocol_reserve_tokens,
@@ -15702,8 +15728,14 @@ def create_app(
         credential_error = None
         try:
             token_configured = bool(credentials.get(profile.credential_key)) if profile else False
+            embedding_token_configured = (
+                bool(credentials.get(profile.embedding_credential_key))
+                if profile and profile.embedding_credential_key
+                else False
+            )
         except CredentialStoreError as exc:
             token_configured = False
+            embedding_token_configured = False
             credential_error = str(exc)
         response = templates.TemplateResponse(
             request=request,
@@ -15714,6 +15746,7 @@ def create_app(
                 "profiles": profile_views,
                 "recent_conversations": recent_conversations,
                 "token_configured": token_configured,
+                "embedding_token_configured": embedding_token_configured,
                 "credential_error": credential_error,
                 "incident_policy_fields": IncidentPolicy.model_json_schema()["properties"],
                 "incident_policy_defaults": IncidentPolicy().model_dump(),
@@ -15747,7 +15780,10 @@ def create_app(
         base_url = form.get("base_url", "").strip().rstrip("/")
         chat_model = form.get("chat_model", "").strip()
         embedding_model = form.get("embedding_model", "").strip() or None
+        embedding_base_url = form.get("embedding_base_url", "").strip().rstrip("/") or None
         token = form.get("api_token", "").strip()
+        embedding_token = form.get("embedding_api_token", "").strip()
+        clear_embedding_token = form.get("clear_embedding_api_token") == "true"
         api_type = form.get("api_type", "responses").strip()
         tls_mode = form.get("tls_mode", "system").strip()
         custom_ca_pem = form.get("custom_ca_pem", "").strip() or None
@@ -15770,6 +15806,17 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if not chat_model or len(chat_model) > 253:
             raise HTTPException(status_code=422, detail="A valid chat model name is required.")
+        if embedding_model and len(embedding_model) > 253:
+            raise HTTPException(status_code=422, detail="Embedding model name must be at most 253 characters.")
+        if embedding_base_url:
+            if len(embedding_base_url) > 2048:
+                raise HTTPException(status_code=422, detail="Embedding base URL must be at most 2048 characters.")
+            if not embedding_model:
+                raise HTTPException(status_code=422, detail="Embedding base URL requires an embedding model ID.")
+            try:
+                validate_embedding_endpoint(embedding_base_url, tls_mode)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=f"Embedding base URL: {exc}") from exc
         if api_type not in {"responses", "chat-completions"}:
             raise HTTPException(status_code=422, detail="API type must be Responses or Chat Completions.")
         if tls_mode not in {"system", "custom_ca", "insecure", "plaintext"}:
@@ -15833,6 +15880,9 @@ def create_app(
             credential_key = (
                 existing_profile.credential_key if existing_profile else f"model_{uuid4().hex}"
             )
+            existing_embedding_credential_key = (
+                existing_profile.embedding_credential_key if existing_profile else None
+            )
         if token:
             if len(token) < 8 or len(token) > 8192:
                 raise HTTPException(status_code=422, detail="The submitted token length is invalid.")
@@ -15847,6 +15897,25 @@ def create_app(
             except CredentialStoreError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+        embedding_credential_key = existing_embedding_credential_key
+        if embedding_token:
+            if len(embedding_token) < 8 or len(embedding_token) > 8192:
+                raise HTTPException(status_code=422, detail="The submitted embedding token length is invalid.")
+            embedding_credential_key = existing_embedding_credential_key or f"{credential_key}_embed"
+            try:
+                await run_in_threadpool(credentials.set, embedding_token, embedding_credential_key)
+            except CredentialStoreError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        elif clear_embedding_token or not embedding_model:
+            if existing_embedding_credential_key:
+                delete_fn = getattr(credentials, "delete", None)
+                if callable(delete_fn):
+                    try:
+                        await run_in_threadpool(delete_fn, existing_embedding_credential_key)
+                    except CredentialStoreError:
+                        pass
+            embedding_credential_key = None
+
         now = datetime.now(timezone.utc)
         effective_custom_ca_pem = custom_ca_pem if tls_mode == "custom_ca" else None
         with Session(request.app.state.engine) as db_session:
@@ -15857,10 +15926,12 @@ def create_app(
                     updated_by=user.username, credential_key=credential_key,
                     is_active=db_session.scalar(select(func.count(ModelProfile.id))) == 0,
                 )
-            connection_changed = is_new_profile or bool(token) or any((
+            connection_changed = is_new_profile or bool(token) or bool(embedding_token) or clear_embedding_token or any((
                 profile.base_url != base_url,
                 profile.chat_model != chat_model,
                 profile.embedding_model != embedding_model,
+                (profile.embedding_base_url or None) != (embedding_base_url or None),
+                (profile.embedding_credential_key or None) != (embedding_credential_key or None),
                 profile.api_type != api_type,
                 profile.tls_mode != tls_mode,
                 (profile.custom_ca_pem or None) != (effective_custom_ca_pem or None),
@@ -15869,6 +15940,8 @@ def create_app(
             profile.base_url = base_url
             profile.chat_model = chat_model
             profile.embedding_model = embedding_model
+            profile.embedding_base_url = embedding_base_url
+            profile.embedding_credential_key = embedding_credential_key
             profile.api_type = api_type
             profile.tls_mode = tls_mode
             profile.custom_ca_pem = effective_custom_ca_pem
@@ -15902,6 +15975,8 @@ def create_app(
                     "provider_label": provider_label,
                     "base_url": base_url,
                     "chat_model": chat_model,
+                    "embedding_model": embedding_model,
+                    "embedding_base_url": embedding_base_url,
                     "reasoning_efforts": reasoning_efforts,
                     "default_reasoning_effort": reasoning_effort or "provider_default",
                     "tool_policy": json.loads(profile.tool_policy_json),
@@ -15953,6 +16028,7 @@ def create_app(
                 raise HTTPException(status_code=409, detail="Save a model profile before testing it.")
             config_snapshot = _profile_config(profile)
             credential_key = profile.credential_key
+            embedding_credential_key = profile.embedding_credential_key
             provider_label = profile.provider_label
         LOGGER.info(
             "podpilot.model_probe.start actor=%s profile_id=%s provider=%s api_type=%s model=%s",
@@ -15968,7 +16044,21 @@ def create_app(
                 api_key = await run_in_threadpool(credentials.get, credential_key)
                 if not api_key:
                     raise ModelProviderError("No model API token is configured.")
-                report = await run_in_threadpool(provider.probe, config_snapshot, api_key)
+                embedding_api_key = (
+                    await run_in_threadpool(credentials.get, embedding_credential_key)
+                    if embedding_credential_key
+                    else None
+                )
+                if embedding_api_key:
+                    report = await run_in_threadpool(
+                        lambda: provider.probe(
+                            config_snapshot,
+                            api_key,
+                            embedding_api_key=embedding_api_key,
+                        )
+                    )
+                else:
+                    report = await run_in_threadpool(provider.probe, config_snapshot, api_key)
                 outcome = "ready" if report.ready else "reduced_capability"
                 capabilities = report.to_dict()
                 error = None if report.ready else (
@@ -16477,6 +16567,49 @@ def create_app(
             ))
             db_session.commit()
         return JSONResponse({"status": "enabled" if enabled else "disabled", "document_id": document_id})
+
+    @app.post("/api/v1/knowledge/{document_id}/delete")
+    async def delete_knowledge(
+        document_id: str, request: Request, user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if not _can_manage_configuration(user):
+            raise HTTPException(status_code=403, detail="Managing cluster memory requires configuration-administrator access.")
+        with Session(request.app.state.engine) as db_session:
+            document = db_session.get(KnowledgeDocument, document_id)
+            if document is None or not document.is_current:
+                raise HTTPException(status_code=404, detail="Knowledge entry not found.")
+            if document.sensitivity == "restricted" and user.role < Role.READ_WRITE:
+                raise HTTPException(status_code=403, detail="Deleting a restricted memory entry requires read/write access.")
+            logical_id = document.logical_id
+            title = document.title
+            versions = list(db_session.scalars(
+                select(KnowledgeDocument).where(KnowledgeDocument.logical_id == logical_id)
+            ))
+            for version in versions:
+                remove_document_from_index(db_session, version.id)
+                db_session.execute(
+                    delete(KnowledgeChunk).where(KnowledgeChunk.document_id == version.id)
+                )
+                db_session.delete(version)
+            db_session.add(AuditEvent(
+                actor=user.username,
+                action="knowledge.delete",
+                outcome="deleted",
+                details_json=json.dumps({
+                    "document_id": document_id,
+                    "logical_id": logical_id,
+                    "title": title,
+                    "deleted_versions": len(versions),
+                }, sort_keys=True),
+            ))
+            db_session.commit()
+        return JSONResponse({
+            "status": "deleted",
+            "document_id": document_id,
+            "logical_id": logical_id,
+            "deleted_versions": len(versions),
+        })
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
