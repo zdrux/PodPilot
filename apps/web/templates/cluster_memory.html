@@ -18,7 +18,7 @@
     {% if vector_stats.active_embedding_model %}
     <strong><code>{{ vector_stats.active_embedding_model }}</code>{% if vector_stats.dimensions %} <small>({{ vector_stats.dimensions | join(', ') }}-dim)</small>{% endif %}</strong>
     {% else %}
-    <strong class="memory-vector-muted">Not configured · <a href="/settings/model">Configure in Model settings</a></strong>
+    <strong class="memory-vector-muted">Not configured · <a href="/settings/model#embeddings-settings">Configure in Model settings</a></strong>
     {% endif %}
   </div>
   <div class="memory-vector-metric">

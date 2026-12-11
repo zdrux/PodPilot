@@ -99,34 +99,11 @@
               <small>Plain HTTP is accepted only for an explicit Kubernetes Service DNS endpoint.</small>
             </label>
 
-            <div class="field-row">
-              <label>
-                Model ID
-                <input name="chat_model" maxlength="253" required value="{{ profile.chat_model if profile else '' }}" placeholder="e.g. redhatai/gemma-4-31b-it" {% if not user.can_manage_configuration %}disabled{% endif %}>
-                <small>Exact model ID served by this endpoint.</small>
-              </label>
-              <label>
-                <span class="model-field-label">Embedding model <span class="field-optional">(optional)</span></span>
-                <input name="embedding_model" maxlength="253" value="{{ profile.embedding_model if profile else '' }}" placeholder="e.g. text-embedding-3-small" {% if not user.can_manage_configuration %}disabled{% endif %}>
-                <small>Enables hybrid semantic search for Cluster Memory.</small>
-              </label>
-            </div>
-
-            <div class="field-row">
-              <label>
-                <span class="model-field-label">Embedding base URL <span class="field-optional">(optional)</span></span>
-                <input name="embedding_base_url" type="url" maxlength="2048" value="{{ profile.embedding_base_url if profile else '' }}" placeholder="Leave blank to use API base URL" {% if not user.can_manage_configuration %}disabled{% endif %}>
-                <small>Separate OpenAI-compatible <code>/v1</code> URL when embeddings are hosted apart from chat. Plain HTTP is accepted for in-cluster <code>.svc</code> endpoints.</small>
-              </label>
-              <label>
-                <span class="model-field-label">Embedding API token <span class="field-optional">(optional)</span></span>
-                <input name="embedding_api_token" type="password" autocomplete="new-password" placeholder="{% if embedding_token_configured %}Leave blank to keep saved embedding token{% else %}Leave blank to reuse API token{% endif %}" {% if not user.can_manage_configuration %}disabled{% endif %}>
-                <small>{% if embedding_token_configured %}Separate embedding token configured in <code>ai-ops/podpilot-model-credentials</code>.{% else %}Optional separate bearer token for the embedding endpoint; falls back to the primary API token.{% endif %}</small>
-                {% if embedding_token_configured and user.can_manage_configuration %}
-                <span class="checkbox-inline"><input type="checkbox" name="clear_embedding_api_token" value="true"> Clear separate embedding token (use primary API token)</span>
-                {% endif %}
-              </label>
-            </div>
+            <label>
+              Model ID
+              <input name="chat_model" maxlength="253" required value="{{ profile.chat_model if profile else '' }}" placeholder="e.g. redhatai/gemma-4-31b-it" {% if not user.can_manage_configuration %}disabled{% endif %}>
+              <small>Exact model ID served by this endpoint.</small>
+            </label>
 
             <div class="field-row">
               <label>
@@ -387,6 +364,89 @@
         </div>
       </section>
       {% endif %}
+
+      <section id="embeddings-settings" class="panel settings-panel admin-config-editor model-editor-panel">
+        <div class="panel-header model-editor-header">
+          <div>
+            <p class="eyebrow">Cluster Memory · Shared across all models</p>
+            <h2>Embeddings endpoint</h2>
+          </div>
+          <div class="model-header-badges">
+            {% if embedding_profile %}
+              <span class="tag status-{{ embedding_profile.status }}">
+                {{ embedding_profile.status | replace('_',' ') }}{% if embedding_profile.status == 'ready' and embedding_profile.dimensions %} · {{ embedding_profile.dimensions }}-dim{% endif %}
+              </span>
+            {% else %}
+              <span class="tag">Lexical only</span>
+            {% endif %}
+          </div>
+        </div>
+
+        <form id="embedding-settings-form" class="settings-form admin-config-form model-settings-form" data-save-url="/api/v1/embedding-profile" {% if not user.can_manage_configuration %}aria-disabled="true"{% endif %}>
+          <section class="model-form-section">
+            <div class="model-section-heading">
+              <h3>Shared vector search</h3>
+              <p>Configure one OpenAI-compatible <code>/v1/embeddings</code> endpoint used by Cluster Memory across every chat model.</p>
+            </div>
+
+            {% if embedding_profile and embedding_profile.last_error %}
+            <p class="probe-error">{{ embedding_profile.last_error }}</p>
+            {% endif %}
+
+            <div class="field-row">
+              <label>
+                Embedding base URL
+                <input name="base_url" type="url" maxlength="2048" required value="{{ embedding_profile.base_url if embedding_profile else '' }}" placeholder="https://embed.example.com/v1 or http://embed.namespace.svc:8000/v1" {% if not user.can_manage_configuration %}disabled{% endif %}>
+                <small>Plain HTTP is accepted only for an explicit Kubernetes Service DNS endpoint.</small>
+              </label>
+              <label>
+                Embedding model ID
+                <input name="embedding_model" maxlength="253" required value="{{ embedding_profile.embedding_model if embedding_profile else '' }}" placeholder="e.g. embedding-gemma or text-embedding-3-small" {% if not user.can_manage_configuration %}disabled{% endif %}>
+                <small>Exact model ID served by this embeddings endpoint.</small>
+              </label>
+            </div>
+
+            <div class="field-row">
+              <label>
+                <span class="model-field-label">API token <span class="field-optional">(optional)</span></span>
+                <input name="api_token" type="password" autocomplete="new-password" placeholder="{% if embedding_profile_token_configured %}Leave blank to keep saved token{% else %}Optional for unauthenticated in-cluster endpoints{% endif %}" {% if not user.can_manage_configuration %}disabled{% endif %}>
+                <small>{% if embedding_profile_token_configured %}Token configured in <code>ai-ops/podpilot-model-credentials</code>; enter a value only to replace it.{% else %}Leave blank if the endpoint does not require bearer auth.{% endif %}</small>
+                {% if embedding_profile_token_configured and user.can_manage_configuration %}
+                <span class="checkbox-inline"><input type="checkbox" name="clear_api_token" value="true"> Clear saved embedding token</span>
+                {% endif %}
+              </label>
+              <label>
+                Transport security
+                <select name="tls_mode" data-embedding-tls-mode {% if not user.can_manage_configuration %}disabled{% endif %}>
+                  <option value="system" {% if not embedding_profile or embedding_profile.tls_mode == 'system' %}selected{% endif %}>HTTPS — system trust</option>
+                  <option value="custom_ca" {% if embedding_profile and embedding_profile.tls_mode == 'custom_ca' %}selected{% endif %}>HTTPS — custom CA</option>
+                  <option value="insecure" {% if embedding_profile and embedding_profile.tls_mode == 'insecure' %}selected{% endif %}>HTTPS — do not verify</option>
+                  <option value="plaintext" {% if embedding_profile and embedding_profile.tls_mode == 'plaintext' %}selected{% endif %}>Plain HTTP — in-cluster Service only</option>
+                </select>
+                <small data-embedding-tls-warning {% if not embedding_profile or embedding_profile.tls_mode not in ('insecure', 'plaintext') %}hidden{% endif %} class="model-tls-warning">Unverified HTTPS and plain HTTP expose bearer tokens and text to interception.</small>
+              </label>
+            </div>
+
+            <label class="model-custom-ca-field" data-embedding-custom-ca {% if not embedding_profile or embedding_profile.tls_mode != 'custom_ca' %}hidden{% endif %}>
+              Custom CA PEM
+              <textarea name="custom_ca_pem" rows="4" maxlength="65536" placeholder="-----BEGIN CERTIFICATE-----" {% if not user.can_manage_configuration %}disabled{% endif %}>{{ embedding_profile.custom_ca_pem if embedding_profile else '' }}</textarea>
+              <small>Required for custom-CA mode. Paste one or more PEM-encoded certificates.</small>
+            </label>
+          </section>
+
+          {% if user.can_manage_configuration %}
+          <div class="form-actions">
+            <button class="button primary" type="submit">Save embeddings</button>
+            {% if embedding_profile %}
+            <button class="button secondary" id="probe-embedding" type="button" data-probe-url="/api/v1/embedding-profile/probe">Test embeddings</button>
+            <button class="button danger" id="delete-embedding" type="button" data-delete-url="/api/v1/embedding-profile/delete" data-confirm="Remove the shared embeddings endpoint? Cluster Memory will fall back to lexical FTS5 search.">Remove</button>
+            {% endif %}
+          </div>
+          {% else %}
+          <p class="muted-copy">Configuration-administrator access is required to change or test embeddings settings.</p>
+          {% endif %}
+        </form>
+      </section>
     </div>
   </div>
   <div class="toast" id="action-toast" role="status" aria-live="polite" hidden></div>

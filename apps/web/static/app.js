@@ -340,6 +340,76 @@ window.PodPilotPage.register("app.js", (page) => {
     });
   });
 
+  const embeddingForm = document.querySelector("#embedding-settings-form");
+  if (embeddingForm?.dataset.saveUrl) {
+    const embTlsSelect = embeddingForm.querySelector("[data-embedding-tls-mode]");
+    const embCustomCa = embeddingForm.querySelector("[data-embedding-custom-ca]");
+    const embTlsWarning = embeddingForm.querySelector("[data-embedding-tls-warning]");
+    const syncEmbeddingTls = () => {
+      if (!embTlsSelect) return;
+      const mode = embTlsSelect.value;
+      if (embCustomCa) embCustomCa.hidden = mode !== "custom_ca";
+      if (embTlsWarning) embTlsWarning.hidden = mode !== "insecure" && mode !== "plaintext";
+    };
+    embTlsSelect?.addEventListener("change", syncEmbeddingTls);
+    syncEmbeddingTls();
+    embeddingForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const submit = embeddingForm.querySelector('button[type="submit"]');
+      if (submit) { submit.disabled = true; submit.textContent = "Saving…"; }
+      try {
+        await sendSettingsRequest(embeddingForm.dataset.saveUrl, new URLSearchParams(new FormData(embeddingForm)));
+        window.sessionStorage.setItem("podpilot-action-notice", JSON.stringify({
+          tone: "success",
+          message: "Embeddings endpoint saved. Click Test embeddings to enable hybrid vector search.",
+        }));
+        window.location.assign("/settings/model#embeddings-settings");
+        window.location.reload();
+      } catch (error) {
+        if (toast) { toast.textContent = error.message; toast.hidden = false; }
+        if (submit) { submit.disabled = false; submit.textContent = "Save embeddings"; }
+      }
+    });
+  }
+  const probeEmbeddingButton = document.querySelector("#probe-embedding");
+  if (probeEmbeddingButton?.dataset.probeUrl) {
+    probeEmbeddingButton.addEventListener("click", async () => {
+      probeEmbeddingButton.disabled = true;
+      probeEmbeddingButton.textContent = "Testing…";
+      try {
+        const payload = await sendSettingsRequest(probeEmbeddingButton.dataset.probeUrl, "");
+        const notice = payload.status === "ready"
+          ? {tone: "success", message: `Embeddings test passed (${payload.dimensions || "?"}-dim). Hybrid search is active for Cluster Memory.`}
+          : {tone: "danger", message: payload.last_error || "Embeddings test failed."};
+        window.sessionStorage.setItem("podpilot-action-notice", JSON.stringify(notice));
+        window.location.reload();
+      } catch (error) {
+        if (toast) { toast.textContent = error.message; toast.hidden = false; }
+        probeEmbeddingButton.disabled = false;
+        probeEmbeddingButton.textContent = "Test embeddings";
+      }
+    });
+  }
+  const deleteEmbeddingButton = document.querySelector("#delete-embedding");
+  if (deleteEmbeddingButton?.dataset.deleteUrl) {
+    deleteEmbeddingButton.addEventListener("click", async () => {
+      if (deleteEmbeddingButton.dataset.confirm && !window.confirm(deleteEmbeddingButton.dataset.confirm)) return;
+      deleteEmbeddingButton.disabled = true;
+      try {
+        await sendSettingsRequest(deleteEmbeddingButton.dataset.deleteUrl, "");
+        window.sessionStorage.setItem("podpilot-action-notice", JSON.stringify({
+          tone: "success",
+          message: "Embeddings endpoint removed. Cluster Memory is using lexical FTS5 search.",
+        }));
+        window.location.assign("/settings/model#embeddings-settings");
+        window.location.reload();
+      } catch (error) {
+        if (toast) { toast.textContent = error.message; toast.hidden = false; }
+        deleteEmbeddingButton.disabled = false;
+      }
+    });
+  }
+
   const setupTagEditor = (form, {onChange} = {}) => {
     const tagEditor = form?.querySelector("[data-tag-editor]");
     if (!tagEditor) return {commit: () => true, tags: new Map()};

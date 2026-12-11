@@ -93,6 +93,7 @@ from podpilot_api.models import (
     ChatMessage,
     Cluster,
     DiagnosticCheck,
+    EmbeddingProfile,
     Investigation,
     KnowledgeChunk,
     KnowledgeDocument,
@@ -769,6 +770,25 @@ def _model_profile_picker_item(profile: ModelProfile) -> dict[str, object]:
     }
 
 
+def _global_embedding_profile(db_session: Session) -> EmbeddingProfile | None:
+    return db_session.get(EmbeddingProfile, 1)
+
+
+def _embedding_profile_config(emb: EmbeddingProfile) -> ModelProfileConfig:
+    return ModelProfileConfig(
+        provider_label="Embeddings",
+        base_url=emb.base_url,
+        chat_model=emb.embedding_model,
+        embedding_model=emb.embedding_model,
+        embedding_base_url=emb.base_url,
+        timeout_seconds=emb.timeout_seconds,
+        max_output_tokens=1024,
+        api_type="chat-completions",
+        tls_mode=emb.tls_mode,
+        custom_ca_pem=emb.custom_ca_pem,
+    )
+
+
 def _resolve_embedding_api_key(
     credentials: ModelCredentialStore,
     profile: ModelProfile,
@@ -790,23 +810,40 @@ def _resolve_embedding_support(
     embed_fn = getattr(provider, "embed_texts", None)
     if not callable(embed_fn):
         return None, None
-    active_profile = profile
-    if active_profile is None:
-        active_profile = db_session.scalar(
-            select(ModelProfile).where(ModelProfile.is_active.is_(True))
+    global_emb = _global_embedding_profile(db_session)
+    if global_emb is not None and global_emb.status == "ready" and global_emb.embedding_model:
+        resolved_key = (
+            credentials.get(global_emb.credential_key)
+            if global_emb.credential_key
+            else "podpilot-no-key"
         )
-    if active_profile is None or not _profile_is_usable(active_profile):
-        return None, None
-    snapshot = _profile_config(active_profile)
-    if not snapshot.embedding_model:
-        return None, None
-    api_key = _resolve_embedding_api_key(credentials, active_profile)
-    if not api_key:
-        return None, None
-    return (
-        snapshot.embedding_model,
-        lambda texts: embed_fn(snapshot, api_key, texts),
+        if resolved_key:
+            emb_snapshot = _embedding_profile_config(global_emb)
+            return (
+                emb_snapshot.embedding_model,
+                lambda texts: embed_fn(emb_snapshot, resolved_key, texts),
+            )
+    # Legacy fallback for profiles saved before the single global embeddings config.
+    candidates: list[ModelProfile | None] = [profile]
+    active_profile = db_session.scalar(
+        select(ModelProfile).where(ModelProfile.is_active.is_(True))
     )
+    if active_profile is not None and (profile is None or active_profile.id != profile.id):
+        candidates.append(active_profile)
+    for candidate in candidates:
+        if candidate is None or not _profile_is_usable(candidate):
+            continue
+        snapshot = _profile_config(candidate)
+        if not snapshot.embedding_model:
+            continue
+        api_key = _resolve_embedding_api_key(credentials, candidate)
+        if not api_key:
+            continue
+        return (
+            snapshot.embedding_model,
+            lambda texts, snap=snapshot, key=api_key: embed_fn(snap, key, texts),
+        )
+    return None, None
 
 
 def _resolve_adhoc_model_profile(
@@ -11870,22 +11907,6 @@ def create_app(
                         agent_actions_used += 1
                         query_vec: list[float] | None = None
                         active_embedding_model: str | None = None
-                        embed_fn = getattr(provider, "embed_texts", None)
-                        effective_embed_key = embedding_api_key or api_key
-                        if profile.embedding_model and callable(embed_fn):
-                            try:
-                                embedded = await run_in_threadpool(
-                                    embed_fn, profile, effective_embed_key, [mem_query],
-                                )
-                                if embedded:
-                                    query_vec = embedded[0]
-                                    active_embedding_model = profile.embedding_model
-                            except Exception:
-                                LOGGER.warning(
-                                    "podpilot.knowledge.embedding_fallback actor=%s conversation_id=%s",
-                                    username,
-                                    conversation_id,
-                                )
                         with Session(engine) as db_session:
                             cluster_row = db_session.get(Cluster, mem_cluster_id)
                             cluster_tags = (
@@ -11893,12 +11914,31 @@ def create_app(
                                 if cluster_row is not None
                                 else {}
                             )
-                            if active_embedding_model and callable(embed_fn):
+                            tool_emb_model, tool_embedder = _resolve_embedding_support(
+                                db_session,
+                                provider=provider,
+                                credentials=credentials,
+                            )
+                            if tool_emb_model and tool_embedder is not None:
+                                try:
+                                    embedded = await run_in_threadpool(
+                                        tool_embedder, [mem_query],
+                                    )
+                                    if embedded:
+                                        query_vec = embedded[0]
+                                        active_embedding_model = tool_emb_model
+                                except Exception:
+                                    LOGGER.warning(
+                                        "podpilot.knowledge.embedding_fallback actor=%s conversation_id=%s",
+                                        username,
+                                        conversation_id,
+                                    )
+                            if active_embedding_model and tool_embedder is not None:
                                 try:
                                     backfilled = await run_in_threadpool(
                                         lambda: backfill_missing_embeddings(
                                             db_session,
-                                            embedder=lambda batch: embed_fn(profile, effective_embed_key, batch),
+                                            embedder=tool_embedder,
                                             embedding_model=active_embedding_model,
                                         )
                                     )
@@ -15724,6 +15764,24 @@ def create_app(
                 }
             profile_view = view(profile) if profile else None
             profile_views = [view(row) for row in rows]
+            global_emb = _global_embedding_profile(db_session)
+            embedding_profile_view = (
+                {
+                    "base_url": global_emb.base_url,
+                    "embedding_model": global_emb.embedding_model,
+                    "tls_mode": global_emb.tls_mode,
+                    "custom_ca_pem": global_emb.custom_ca_pem or "",
+                    "timeout_seconds": global_emb.timeout_seconds,
+                    "status": global_emb.status,
+                    "dimensions": global_emb.dimensions,
+                    "last_error": global_emb.last_error,
+                    "last_probe_at": global_emb.last_probe_at,
+                    "updated_by": global_emb.updated_by,
+                    "updated_at": global_emb.updated_at,
+                }
+                if global_emb is not None
+                else None
+            )
             recent_conversations = recent_conversations_for(db_session, user.username, session_id=_delegated_session_id(request))
         credential_error = None
         try:
@@ -15733,9 +15791,15 @@ def create_app(
                 if profile and profile.embedding_credential_key
                 else False
             )
+            embedding_profile_token_configured = (
+                bool(credentials.get(global_emb.credential_key))
+                if global_emb is not None and global_emb.credential_key
+                else False
+            )
         except CredentialStoreError as exc:
             token_configured = False
             embedding_token_configured = False
+            embedding_profile_token_configured = False
             credential_error = str(exc)
         response = templates.TemplateResponse(
             request=request,
@@ -15744,6 +15808,8 @@ def create_app(
                 "user": user,
                 "profile": profile_view,
                 "profiles": profile_views,
+                "embedding_profile": embedding_profile_view,
+                "embedding_profile_token_configured": embedding_profile_token_configured,
                 "recent_conversations": recent_conversations,
                 "token_configured": token_configured,
                 "embedding_token_configured": embedding_token_configured,
@@ -16210,6 +16276,215 @@ def create_app(
             response["activated_profile_id"] = replacement_id
         return JSONResponse(response)
 
+    @app.post("/api/v1/embedding-profile")
+    async def save_embedding_profile(
+        request: Request,
+        user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if not _can_manage_configuration(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Embeddings settings require configuration-administrator access.",
+            )
+        form = await _urlencoded(request)
+        base_url = form.get("base_url", "").strip().rstrip("/")
+        embedding_model = form.get("embedding_model", "").strip()
+        tls_mode = form.get("tls_mode", "system").strip()
+        custom_ca_pem = form.get("custom_ca_pem", "").strip() or None
+        token = form.get("api_token", "").strip()
+        clear_token = form.get("clear_api_token") == "true"
+        if not embedding_model or len(embedding_model) > 253:
+            raise HTTPException(status_code=422, detail="A valid embedding model name is required.")
+        if not base_url or len(base_url) > 2048:
+            raise HTTPException(status_code=422, detail="A valid embedding base URL is required.")
+        try:
+            validate_model_endpoint(base_url, tls_mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if tls_mode == "custom_ca" and not custom_ca_pem:
+            raise HTTPException(status_code=422, detail="Custom-CA mode requires a PEM CA bundle.")
+        if custom_ca_pem and len(custom_ca_pem) > 65_536:
+            raise HTTPException(status_code=422, detail="The custom CA bundle is too large.")
+        if custom_ca_pem and "PRIVATE KEY" in custom_ca_pem.upper():
+            raise HTTPException(status_code=422, detail="Custom CA input must not contain a private key.")
+        try:
+            timeout_seconds = float(form.get("timeout_seconds", "30") or "30")
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Timeout must be numeric.") from exc
+        if not 3 <= timeout_seconds <= app_settings.model_timeout_max_seconds:
+            raise HTTPException(status_code=422, detail="Timeout is outside the allowed range.")
+
+        with Session(request.app.state.engine) as db_session:
+            existing = _global_embedding_profile(db_session)
+            existing_cred_key = existing.credential_key if existing is not None else None
+
+        credential_key = existing_cred_key
+        if token:
+            if len(token) < 8 or len(token) > 8192:
+                raise HTTPException(status_code=422, detail="The submitted embedding token length is invalid.")
+            credential_key = "embedding_global"
+            try:
+                await run_in_threadpool(credentials.set, token, credential_key)
+            except CredentialStoreError as exc:
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+        elif clear_token and existing_cred_key:
+            delete_fn = getattr(credentials, "delete", None)
+            if callable(delete_fn):
+                try:
+                    await run_in_threadpool(delete_fn, existing_cred_key)
+                except CredentialStoreError:
+                    pass
+            credential_key = None
+
+        now = datetime.now(timezone.utc)
+        effective_custom_ca_pem = custom_ca_pem if tls_mode == "custom_ca" else None
+        with Session(request.app.state.engine) as db_session:
+            emb = _global_embedding_profile(db_session)
+            is_new = emb is None
+            if emb is None:
+                emb = EmbeddingProfile(id=1, updated_by=user.username, updated_at=now)
+            connection_changed = is_new or bool(token) or clear_token or any((
+                emb.base_url != base_url,
+                emb.embedding_model != embedding_model,
+                emb.tls_mode != tls_mode,
+                (emb.custom_ca_pem or None) != (effective_custom_ca_pem or None),
+            ))
+            emb.base_url = base_url
+            emb.embedding_model = embedding_model
+            emb.credential_key = credential_key
+            emb.tls_mode = tls_mode
+            emb.custom_ca_pem = effective_custom_ca_pem
+            emb.timeout_seconds = timeout_seconds
+            if connection_changed:
+                emb.status = "not_tested"
+                emb.dimensions = None
+                emb.last_error = None
+                emb.last_probe_at = None
+            emb.updated_by = user.username
+            emb.updated_at = now
+            db_session.add(emb)
+            db_session.add(AuditEvent(
+                actor=user.username,
+                action="embedding_profile.save",
+                outcome=emb.status,
+                details_json=json.dumps({
+                    "base_url": base_url,
+                    "embedding_model": embedding_model,
+                    "tls_mode": tls_mode,
+                    "token_configured": bool(credential_key),
+                }, sort_keys=True),
+            ))
+            db_session.commit()
+        return JSONResponse({
+            "status": "saved",
+            "token_configured": bool(credential_key),
+        })
+
+    @app.post("/api/v1/embedding-profile/probe")
+    async def probe_embedding_profile(
+        request: Request,
+        user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if not _can_manage_configuration(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Testing embeddings settings requires configuration-administrator access.",
+            )
+        with Session(request.app.state.engine) as db_session:
+            emb = _global_embedding_profile(db_session)
+            if emb is None:
+                raise HTTPException(status_code=409, detail="Save an embeddings endpoint before testing it.")
+            snapshot = _embedding_profile_config(emb)
+            credential_key = emb.credential_key
+        embed_fn = getattr(provider, "embed_texts", None)
+        if not callable(embed_fn):
+            raise HTTPException(status_code=501, detail="Configured model provider does not support embeddings.")
+        dimensions: int | None = None
+        error: str | None = None
+        outcome = "ready"
+        try:
+            resolved_key = (
+                await run_in_threadpool(credentials.get, credential_key)
+                if credential_key
+                else "podpilot-no-key"
+            )
+            if credential_key and not resolved_key:
+                raise ModelProviderError("The configured embedding API token is unavailable.")
+            vectors = await run_in_threadpool(
+                embed_fn, snapshot, resolved_key or "podpilot-no-key", ["PodPilot capability probe"]
+            )
+            if not vectors or not vectors[0]:
+                raise ModelProviderError("Embedding endpoint returned an empty vector.")
+            dimensions = len(vectors[0])
+        except (CredentialStoreError, ModelProviderError, ValueError) as exc:
+            outcome = "unavailable"
+            error = str(exc)
+        now = datetime.now(timezone.utc)
+        with Session(request.app.state.engine) as db_session:
+            emb = _global_embedding_profile(db_session)
+            if emb is not None:
+                emb.status = outcome
+                emb.dimensions = dimensions
+                emb.last_error = error
+                emb.last_probe_at = now
+                db_session.add(AuditEvent(
+                    actor=user.username,
+                    action="embedding_profile.probe",
+                    outcome=outcome,
+                    details_json=json.dumps({
+                        "base_url": emb.base_url,
+                        "embedding_model": emb.embedding_model,
+                        "dimensions": dimensions,
+                        "error": error,
+                    }, sort_keys=True),
+                ))
+                db_session.commit()
+        return JSONResponse({
+            "status": outcome,
+            "dimensions": dimensions,
+            "last_error": error,
+        })
+
+    @app.post("/api/v1/embedding-profile/delete")
+    async def delete_embedding_profile(
+        request: Request,
+        user: AuthContext = Depends(current_user),
+    ) -> JSONResponse:
+        _verify_csrf(request)
+        if not _can_manage_configuration(user):
+            raise HTTPException(
+                status_code=403,
+                detail="Deleting embeddings settings requires configuration-administrator access.",
+            )
+        with Session(request.app.state.engine) as db_session:
+            emb = _global_embedding_profile(db_session)
+            if emb is None:
+                raise HTTPException(status_code=404, detail="Embeddings endpoint is not configured.")
+            credential_key = emb.credential_key
+            base_url = emb.base_url
+            embedding_model = emb.embedding_model
+            db_session.delete(emb)
+            db_session.add(AuditEvent(
+                actor=user.username,
+                action="embedding_profile.delete",
+                outcome="deleted",
+                details_json=json.dumps({
+                    "base_url": base_url,
+                    "embedding_model": embedding_model,
+                }, sort_keys=True),
+            ))
+            db_session.commit()
+        if credential_key:
+            delete_fn = getattr(credentials, "delete", None)
+            if callable(delete_fn):
+                try:
+                    await run_in_threadpool(delete_fn, credential_key)
+                except CredentialStoreError:
+                    pass
+        return JSONResponse({"status": "deleted"})
+
     @app.get("/memory", response_class=HTMLResponse)
     async def cluster_memory(request: Request, user: AuthContext = Depends(current_user)):
         if not _can_manage_configuration(user):
@@ -16230,11 +16505,13 @@ def create_app(
             active_profile = db_session.scalar(
                 select(ModelProfile).where(ModelProfile.is_active.is_(True))
             )
-            active_embedding_model = (
-                active_profile.embedding_model
-                if active_profile is not None and active_profile.embedding_model
-                else None
-            )
+            global_emb = _global_embedding_profile(db_session)
+            if global_emb is not None and global_emb.status == "ready" and global_emb.embedding_model:
+                active_embedding_model = global_emb.embedding_model
+            elif active_profile is not None and active_profile.embedding_model:
+                active_embedding_model = active_profile.embedding_model
+            else:
+                active_embedding_model = None
             improve_model_ready = bool(active_profile is not None and _profile_is_usable(active_profile))
             improve_model_label = active_profile.provider_label if active_profile is not None else ""
             vector_stats = knowledge_index_stats(

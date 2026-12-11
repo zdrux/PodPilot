@@ -508,8 +508,7 @@ def test_save_and_probe_model_profile_with_separate_embedding_url(tmp_path: Path
     with TestClient(app, base_url="https://testserver") as client:
         page = client.get("/settings/model", headers={"x-forwarded-user": "ada"})
         assert page.status_code == 200
-        assert 'name="embedding_base_url"' in page.text
-        assert 'name="embedding_api_token"' in page.text
+        assert 'id="embedding-settings-form"' in page.text
         csrf = re.search(r'name="podpilot-csrf" content="([^"]+)"', page.text).group(1)
         headers = {"x-forwarded-user": "ada", "x-podpilot-csrf": csrf}
 
@@ -565,11 +564,9 @@ def test_save_and_probe_model_profile_with_separate_embedding_url(tmp_path: Path
         assert saved.status_code == 200
         profile_id = saved.json()["profile_id"]
 
-        # Model settings page shows saved embedding URL and never leaks the token
+        # Model settings page never leaks the token
         refreshed = client.get(f"/settings/model?edit={profile_id}", headers={"x-forwarded-user": "ada"})
         assert refreshed.status_code == 200
-        assert "https://embed.example.test/v1" in refreshed.text
-        assert "clear_embedding_api_token" in refreshed.text
         assert "embed-secret-token-5678" not in refreshed.text
 
         # Probe passes both chat key and separate embedding key
@@ -750,3 +747,193 @@ def test_delete_knowledge_entry_removes_document_chunks_embeddings_and_fts(tmp_p
 
         after_page = client.get("/memory", headers={"x-forwarded-user": "ada"})
         assert "Obsolete Service Mesh CRD note" not in after_page.text
+
+
+def test_global_embedding_profile_save_probe_resolve_and_delete(tmp_path: Path):
+    import re
+    from fastapi.testclient import TestClient
+
+    from podpilot_api.auth import Role, StaticRoleResolver
+    from podpilot_api.main import _resolve_embedding_support, create_app
+    from podpilot_api.models import ModelProfile
+    from podpilot_api.settings import Settings
+
+    db_path = tmp_path / "global_embed.db"
+    setup_engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(setup_engine)
+    ensure_knowledge_fts(setup_engine)
+    setup_engine.dispose()
+    settings = Settings(
+        data_dir=tmp_path,
+        database_url=f"sqlite:///{db_path}",
+        auth_mode="proxy",
+        role_investigator_groups=[],
+        role_read_write_groups=[],
+        role_breakglass_groups=[],
+    )
+
+    class MemoryCreds:
+        def __init__(self) -> None:
+            self.store: dict[str, str] = {}
+
+        def get(self, key: str) -> str | None:
+            return self.store.get(key)
+
+        def set(self, token: str, key: str) -> None:
+            self.store[key] = token
+
+        def delete(self, key: str) -> None:
+            self.store.pop(key, None)
+
+    embed_calls: list[dict[str, object]] = []
+
+    class FakeEmbedProvider:
+        def embed_texts(self, profile, api_key, texts):
+            embed_calls.append({
+                "base_url": profile.base_url,
+                "embedding_model": profile.embedding_model,
+                "tls_mode": profile.tls_mode,
+                "api_key": api_key,
+                "texts": list(texts),
+            })
+            return [[0.6, 0.8, 0.0] for _ in texts]
+
+    creds = MemoryCreds()
+    fake_provider = FakeEmbedProvider()
+    app = create_app(
+        settings=settings,
+        role_resolver=StaticRoleResolver({"ada": Role.BREAKGLASS}),
+        model_provider=fake_provider,
+        credential_store=creds,
+    )
+    with TestClient(app, base_url="https://testserver") as client:
+        # Create two chat models with NO per-model embedding settings
+        now = datetime.now(timezone.utc)
+        with Session(app.state.engine) as db:
+            db.add(ModelProfile(
+                id=1, updated_at=now, updated_by="ada",
+                provider_label="Primary Chat", api_type="chat-completions",
+                base_url="https://chat-1.example.test/v1", chat_model="gpt-oss-120b",
+                credential_key="model_1", tls_mode="system",
+                timeout_seconds=180.0, max_output_tokens=16000, is_active=True, status="ready",
+            ))
+            db.add(ModelProfile(
+                id=2, updated_at=now, updated_by="ada",
+                provider_label="Secondary Chat", api_type="chat-completions",
+                base_url="https://chat-2.example.test/v1", chat_model="gemma-4-31b-it",
+                credential_key="model_2", tls_mode="system",
+                timeout_seconds=180.0, max_output_tokens=16000, is_active=False, status="ready",
+            ))
+            db.commit()
+
+        page = client.get("/settings/model", headers={"x-forwarded-user": "ada"})
+        assert page.status_code == 200
+        assert 'id="embedding-settings-form"' in page.text
+        assert 'name="embedding_base_url"' not in page.text
+        csrf = re.search(r'name="podpilot-csrf" content="([^"]+)"', page.text).group(1)
+        headers = {"x-forwarded-user": "ada", "x-podpilot-csrf": csrf}
+
+        # Reject external plaintext http:// URL
+        bad = client.post(
+            "/api/v1/embedding-profile",
+            headers=headers,
+            data={
+                "base_url": "http://embed.example.test/v1",
+                "embedding_model": "embedding-gemma",
+                "tls_mode": "plaintext",
+            },
+        )
+        assert bad.status_code == 422
+
+        # Save unauthenticated in-cluster Service endpoint
+        saved = client.post(
+            "/api/v1/embedding-profile",
+            headers=headers,
+            data={
+                "base_url": "http://embedding-gemma.ai-ops.svc:8080/v1/",
+                "embedding_model": "embedding-gemma",
+                "tls_mode": "plaintext",
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.json()["token_configured"] is False
+
+        # Before probe, _resolve_embedding_support does not activate untested endpoint
+        with Session(app.state.engine) as db:
+            assert _resolve_embedding_support(db, provider=fake_provider, credentials=creds) == (None, None)
+
+        # Probe verifies endpoint and records dimensions
+        probed = client.post("/api/v1/embedding-profile/probe", headers=headers)
+        assert probed.status_code == 200
+        assert probed.json()["status"] == "ready"
+        assert probed.json()["dimensions"] == 3
+
+        # Both chat models automatically resolve the single global embedding-gemma endpoint
+        with Session(app.state.engine) as db:
+            for profile_id in (1, 2):
+                chat_profile = db.get(ModelProfile, profile_id)
+                model_name, embedder = _resolve_embedding_support(
+                    db, provider=fake_provider, credentials=creds, profile=chat_profile
+                )
+                assert model_name == "embedding-gemma"
+                assert embedder is not None
+                embedder(["test query"])
+                assert embed_calls[-1]["base_url"] == "http://embedding-gemma.ai-ops.svc:8080/v1"
+
+        # /memory shows embedding-gemma as active
+        mem_page = client.get("/memory", headers={"x-forwarded-user": "ada"})
+        assert mem_page.status_code == 200
+        assert "embedding-gemma" in mem_page.text
+
+        # Update with an optional bearer token
+        with_token = client.post(
+            "/api/v1/embedding-profile",
+            headers=headers,
+            data={
+                "base_url": "https://embed.example.test/v1",
+                "embedding_model": "embedding-gemma",
+                "tls_mode": "system",
+                "api_token": "embed-bearer-secret-9999",
+            },
+        )
+        assert with_token.status_code == 200
+        assert with_token.json()["token_configured"] is True
+        assert client.post("/api/v1/embedding-profile/probe", headers=headers).json()["status"] == "ready"
+        assert embed_calls[-1]["api_key"] == "embed-bearer-secret-9999"
+
+        # Token is never leaked in Model settings HTML
+        settings_after = client.get("/settings/model", headers={"x-forwarded-user": "ada"})
+        assert "embed-bearer-secret-9999" not in settings_after.text
+        assert "clear_api_token" in settings_after.text
+
+        # Delete returns to lexical-only
+        deleted = client.post("/api/v1/embedding-profile/delete", headers=headers)
+        assert deleted.status_code == 200
+        assert creds.get("embedding_global") is None
+        with Session(app.state.engine) as db:
+            assert _resolve_embedding_support(db, provider=fake_provider, credentials=creds) == (None, None)
+
+
+def test_migration_0033_global_embedding_profile_roundtrip(tmp_path: Path, monkeypatch):
+    from podpilot_api.settings import get_settings
+
+    db_path = tmp_path / "alembic_0033.db"
+    db_url = f"sqlite:///{db_path}"
+    monkeypatch.setenv("PODPILOT_DATABASE_URL", db_url)
+    get_settings.cache_clear()
+    try:
+        cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        cfg.set_main_option("sqlalchemy.url", db_url)
+        command.upgrade(cfg, "0033_global_embedding_profile")
+
+        engine = create_engine(db_url)
+        assert "embedding_profiles" in inspect(engine).get_table_names()
+
+        command.downgrade(cfg, "0032_embedding_endpoint_url")
+        assert "embedding_profiles" not in inspect(engine).get_table_names()
+
+        command.upgrade(cfg, "head")
+        assert "embedding_profiles" in inspect(engine).get_table_names()
+        engine.dispose()
+    finally:
+        get_settings.cache_clear()

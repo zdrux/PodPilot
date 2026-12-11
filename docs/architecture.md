@@ -431,10 +431,10 @@ Aggregate application-log rankings similarly discover the conventional
 
 Cluster memory stores curated Markdown or text as immutable
 versions in SQLite, indexes heading-aware bounded chunks with FTS5, and optionally stores
-L2-normalized float32 chunk embeddings in `knowledge_chunk_embeddings` when the active model
-profile configures an `embedding_model` (either on the chat endpoint or on a separately
-hosted `embedding_base_url` with an optional separate bearer token in
-`podpilot-model-credentials`). Configuration administrators
+L2-normalized float32 chunk embeddings in `knowledge_chunk_embeddings` when the shared
+global `EmbeddingProfile` is configured and tested in Model settings (one OpenAI-compatible
+`/v1/embeddings` endpoint with an optional bearer token in `podpilot-model-credentials`,
+reused across all chat models). Configuration administrators
 create, revise, enable, disable, and delete entries; Investigators can preview retrieval.
 Normal code filters candidates by current version, enabled and reviewed state,
 expiry, optional namespace, sensitivity, and target eligibility before ranking.

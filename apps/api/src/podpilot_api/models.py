@@ -83,6 +83,28 @@ class ModelProfile(Base):
     )
 
 
+class EmbeddingProfile(Base):
+    __tablename__ = "embedding_profiles"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    base_url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    embedding_model: Mapped[str] = mapped_column(String(253), nullable=False)
+    credential_key: Mapped[str | None] = mapped_column(String(253), nullable=True)
+    tls_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="system")
+    custom_ca_pem: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timeout_seconds: Mapped[float] = mapped_column(Float, nullable=False, default=30.0)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="not_tested")
+    dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_probe_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_by: Mapped[str] = mapped_column(String(253), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+
 class Cluster(Base):
     __tablename__ = "clusters"
 
