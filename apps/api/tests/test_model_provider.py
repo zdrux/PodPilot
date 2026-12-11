@@ -1151,8 +1151,68 @@ def test_strip_reasoning_tokens_removes_gemma_channel_and_think_blocks() -> None
         strip_reasoning_tokens("<channel|>| Name | Status |\n| --- | --- |\n| master-0 | Ready |")
         == "| Name | Status |\n| --- | --- |\n| master-0 | Ready |"
     )
+    # Prompt-prefilled reasoning where only the closing marker appears in completion
+    assert (
+        strip_reasoning_tokens(
+            "The user is asking for pods.\nWait, let me check...<channel|>Here are the pods."
+        )
+        == "Here are the pods."
+    )
+    assert (
+        strip_reasoning_tokens("Internal scratchpad...</think>\nClean answer.")
+        == "Clean answer."
+    )
+    # Unclosed reasoning blocks (e.g. truncated by max_tokens) should not leak as prose
+    assert (
+        strip_reasoning_tokens("<|channel>thought\nThe user is asking for the otel-collector password...")
+        == ""
+    )
+    assert strip_reasoning_tokens("<think>Still thinking about stdout...") == ""
+    assert (
+        strip_reasoning_tokens("Final answer.\n<|channel>thought\nWait, double-checking...")
+        == "Final answer."
+    )
+    # Harmony / gpt-oss channel blocks
+    assert (
+        strip_reasoning_tokens(
+            "<|channel|>analysis<|message|>Plan: inspect secret.<|end|>"
+            "<|start|>assistant<|channel|>final<|message|>The secret is `otel-collector`."
+        )
+        == "The secret is `otel-collector`."
+    )
+    assert (
+        strip_reasoning_tokens("<|channel|>analysis<|message|>Unclosed analysis...")
+        == ""
+    )
     assert strip_reasoning_tokens("Plain answer.") == "Plain answer."
     assert strip_reasoning_tokens(None) is None
+
+
+def test_agent_final_answer_quality_issue_detects_leaked_reasoning() -> None:
+    from podpilot_api.main import _agent_final_answer_quality_issue
+
+    leaked_opening = (
+        "The user is asking for the ID and password configured for the `otel-collector` "
+        "deployment in the `kafka-observability` namespace.\n\n"
+        "From the previous `execute_shell` output:\n"
+        "1. The `otel-collector` ConfigMap shows `username: metrics-producer`."
+    )
+    assert _agent_final_answer_quality_issue(leaked_opening) == "leaked_reasoning"
+
+    leaked_scratchpad = (
+        "From the previous `execute_shell` output, the ConfigMap has `password: [REDACTED]`.\n\n"
+        "Wait, the `stdout` shows `password: [REDACTED]`. Actually, looking closer at the "
+        "stdout, this is likely the broker's redaction."
+    )
+    assert _agent_final_answer_quality_issue(leaked_scratchpad) == "leaked_reasoning"
+
+    normal_answer = (
+        "For the `otel-collector` deployment in `kafka-observability`:\n\n"
+        "- **Username:** `metrics-producer` (configured in the `otel-collector` ConfigMap)\n"
+        "- **Password:** stored in Secret `otel-collector` under key `kafka_metrics_password` "
+        "(value redacted by PodPilot)."
+    )
+    assert _agent_final_answer_quality_issue(normal_answer) is None
 
 
 def test_strip_leaked_finish_payload_removes_trailing_json_and_table() -> None:

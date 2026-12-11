@@ -162,11 +162,33 @@ def _enforce_model_window(profile: ModelProfileConfig, request: httpx.Request) -
 _REASONING_CHANNEL_PATTERN = re.compile(
     r"<\|channel>thought\b.*?<channel\|>", re.DOTALL | re.IGNORECASE
 )
+_REASONING_UNOPENED_CHANNEL_PATTERN = re.compile(
+    r"^.*<channel\|>", re.DOTALL | re.IGNORECASE
+)
+_REASONING_UNCLOSED_CHANNEL_PATTERN = re.compile(
+    r"<\|channel>thought\b.*$", re.DOTALL | re.IGNORECASE
+)
 _REASONING_STRAY_CHANNEL_PATTERN = re.compile(
     r"(?:<\|channel>(?:thought\b)?|<channel\|>)", re.IGNORECASE
 )
 _REASONING_THINK_PATTERN = re.compile(
-    r"<think\b[^>]*>.*?</think>", re.DOTALL | re.IGNORECASE
+    r"<(?:think|thought)\b[^>]*>.*?</(?:think|thought)>", re.DOTALL | re.IGNORECASE
+)
+_REASONING_UNOPENED_THINK_PATTERN = re.compile(
+    r"^.*</(?:think|thought)>", re.DOTALL | re.IGNORECASE
+)
+_REASONING_UNCLOSED_THINK_PATTERN = re.compile(
+    r"<(?:think|thought)\b[^>]*>.*$", re.DOTALL | re.IGNORECASE
+)
+_REASONING_HARMONY_ANALYSIS_PATTERN = re.compile(
+    r"<\|channel\|>analysis<\|message\|>.*?(?:<\|end\|>|$)", re.DOTALL | re.IGNORECASE
+)
+_REASONING_HARMONY_FINAL_PREFIX_PATTERN = re.compile(
+    r"^.*<\|start\|>assistant<\|channel\|>final<\|message\|>", re.DOTALL | re.IGNORECASE
+)
+_REASONING_HARMONY_STRAY_PATTERN = re.compile(
+    r"(?:<\|start\|>assistant)?<\|channel\|>(?:final|analysis)<\|message\|>|<\|return\|>|<\|end\|>",
+    re.IGNORECASE,
 )
 _TRAILING_SEPARATOR_PATTERN = re.compile(
     r"(?:\n\s*---+\s*)?(?:\n\s*\*?Investigation completed[^\n]*\*?\s*)?$",
@@ -187,10 +209,19 @@ def strip_reasoning_tokens(text: str | None) -> str | None:
     if text is None:
         return None
     cleaned = _REASONING_CHANNEL_PATTERN.sub("", text)
-    cleaned = _REASONING_STRAY_CHANNEL_PATTERN.sub("", cleaned)
     cleaned = _REASONING_THINK_PATTERN.sub("", cleaned)
+    cleaned = _REASONING_HARMONY_ANALYSIS_PATTERN.sub("", cleaned)
+    # Handle prompt-prefilled reasoning where only the closing marker appears in output.
+    cleaned = _REASONING_UNOPENED_CHANNEL_PATTERN.sub("", cleaned)
+    cleaned = _REASONING_UNOPENED_THINK_PATTERN.sub("", cleaned)
+    cleaned = _REASONING_HARMONY_FINAL_PREFIX_PATTERN.sub("", cleaned)
+    # Handle truncated/unclosed reasoning blocks so raw thoughts never leak as final replies.
+    cleaned = _REASONING_UNCLOSED_CHANNEL_PATTERN.sub("", cleaned)
+    cleaned = _REASONING_UNCLOSED_THINK_PATTERN.sub("", cleaned)
+    cleaned = _REASONING_STRAY_CHANNEL_PATTERN.sub("", cleaned)
+    cleaned = _REASONING_HARMONY_STRAY_PATTERN.sub("", cleaned)
     if cleaned != text:
-        cleaned = cleaned.lstrip()
+        cleaned = cleaned.strip()
     return cleaned
 
 
@@ -2936,7 +2967,11 @@ class OpenAIChatCompletionsProvider(OpenAIResponsesProvider):
                         },
                         "answer": {
                             "type": "string",
-                            "description": "The operator-facing answer in Markdown.",
+                            "description": (
+                                "The final operator-facing answer in Markdown only. Never include "
+                                "internal reasoning, scratchpad notes, self-corrections, or "
+                                "third-person 'The user is asking...' narration."
+                            ),
                         },
                         "unresolved_safe_reads": {
                             "type": "array",
